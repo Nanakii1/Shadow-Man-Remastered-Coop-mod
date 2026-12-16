@@ -51,12 +51,13 @@ static volatile LONG g_announced;
 void* g_orig[NUM_HOOKED_SLOTS];
 
 static int g_dlog;
+static int g_teddy_names = 1, g_head_names = 1;   /* coopmod.ini teddy_namen / kopf_namen */
 static void logf_(const char* fmt, ...) {
     if (!g_log) return;
     if (!g_dlog) {   /* laufende Test- und Statusausgaben nur im Diagnose-Log */
         static const char* noisy[] = { "DIAG", "WDIAG", "GOVI", "Drehung", "Matrix-Drehsinn", "Gegnerposition", "Partner-Slot", "Render-Hook",
             "Fallen vom Host", "Schuss an Partner", "Geister-Geschoss", "Nahes Modell", "Figur #", "Waffenmodell", "Schattenschuss",
-            "Eigener Statuenschuss", "Statuenschuss vom Host", "Geschoss eines fremden", "Gegner nachgetoetet", "Ich: " };
+            "Eigener Statuenschuss", "Statuenschuss vom Host", "Geschoss eines fremden", "Gegner nachgetoetet", "Ich: ", "Textflaeche", "Objektzustand" };
         for (size_t i = 0; i < sizeof noisy / sizeof *noisy; i++) if (!strncmp(fmt, noisy[i], strlen(noisy[i]))) return;
     }
     SYSTEMTIME t; GetLocalTime(&t);
@@ -131,7 +132,7 @@ typedef struct { float yaw; float pad; float x, y, z; } player_xform_t;
 
 // ---------------- Netzwerk ----------------
 #define COOP_MAGIC 0x504F4F43u /* "COOP" */
-#define COOP_VERSION 18
+#define COOP_VERSION 21
 /* zuverlaessige Ereignisse (z. B. Gegnerschaden), werden bis zur Bestaetigung wiederholt */
 typedef struct { uint32_t id, level, vt; float sx, sy, sz, amount; int32_t hit[3]; uint32_t kind; } coop_ev_t;   /* kind 0 = Gegnerschaden, 1 = Speicherstand-Eintrag, 2 = Objekt entfernt (Pickup) */   /* hit = Trefferart +0x364/+0x368/+0x36C */
 /* Gegnerzustand: nur Gegner, die der Absender "besitzt" (sein Spieler ist naeher) */
@@ -142,10 +143,11 @@ typedef struct {
     uint32_t magic; uint16_t version; uint16_t type; uint32_t seq;
     uint32_t level_id;            /* noch ungenutzt */
     float x, y, z, yaw;
-    uint8_t has_player; uint8_t pad[3];
+    uint8_t has_player; uint8_t pad[3];   /* pad[0..1]: Sektor des Spielers (+0xD4), fuer den Teleport zum Partner */
     int32_t anim_id; float anim_frame;
     uint8_t wvis, wpad[3]; uint32_t whash[4]; char name[16]; float wspin[2]; float wcharge[2];   /* wspin: Drehwinkel der Violator-Klingen */   /* Handwaffen: sichtbar (Bit je Hand), Modellkennung */
     uint32_t ev_ack; uint8_t ev_n; uint8_t act_n; uint8_t ev_pad[2];
+    uint32_t sess;                /* Zufallskennung der Spielsitzung: neu gestartetes Spiel -> Ereigniszaehler neu abgleichen */
     coop_ev_t ev[EV_PER_PK];
     coop_act_t act[ACT_PER_PK];
     uint16_t pose_n; uint16_t pose_pad;   /* Koerperhaltung: pose_n Eintraege a 7 int16 (Quaternion*32767, Position relativ*8) */
@@ -286,7 +288,14 @@ static CRITICAL_SECTION g_pose_cs;
 static int16_t g_mypose[128 * 7]; static size_t g_mypose_n; static ULONGLONG g_mypose_time;
 static int16_t g_pose_prev[128 * 7], g_pose_cur[128 * 7]; static size_t g_pose_prev_n, g_pose_cur_n; static ULONGLONG g_pose_prev_t, g_pose_cur_t;
 static void weapon_fill(coop_packet_t* pk);
+static int g_tp_key = 0x77;
+static volatile int g_hp_pct = 100; static int g_hp_key_dn = 0x78, g_hp_key_up = 0x79;   /* Gegner-Leben in Prozent, F9/F10 */
+static char g_osd[64]; static ULONGLONG g_osd_until;
 static char g_myname[16]; static int g_font_idx = -1, g_font_test;
+static volatile size_t g_mypose_c8;
+/* Andere Gestalt des Partners (Cheats wie "Play as Duppie"): Modell/Texturen der Gestalt laden (Tabelle 0x1406B7460, 0x18 je Gestalt:
+   .msh, .skn, Texturordner; Byte 0x1406B7448 = keine Texturen) und beim Zeichnen des Partners Spieler+0x118/+0x110 kurz tauschen. */
+static int g_alt_form = -1; static void* g_alt_skel; static void* g_alt_model; static void* g_alt_tex; static LONG g_alt_ep = -1;
 static coop_packet_t g_remote; static ULONGLONG g_remote_time; static uint32_t g_recv_count, g_send_count;
 static char g_dir[MAX_PATH];
 static volatile int g_xtrace_req;
@@ -299,10 +308,15 @@ static volatile uint32_t g_local_level = 0xFFFFFFFF;   /* GameFlags+0x2C = Level
 #define COOP_EV_RING 256
 static CRITICAL_SECTION g_ev_cs;
 static coop_ev_t g_ev_ring[COOP_EV_RING]; static uint32_t g_ev_next = 1, g_peer_ack = 0, g_ev_recv_last = 0;
+static uint32_t g_my_sess, g_peer_sess; static int g_ev_resync;
+
 static void dmgq_add(const coop_ev_t* e);
+static void kill_add(const coop_ev_t* e);
 static void save_ev_recv(const coop_ev_t* e);
 static void node_ev_recv(const coop_ev_t* e);
 static void rq_recv(const coop_ev_t* e);
+static void evq_recv(const coop_ev_t* e);
+static void plank_recv(const coop_ev_t* e);
 static void orb_ev_recv(const coop_ev_t* e);
 static void gq_recv(const coop_ev_t* e);
 static void expl_ev_recv(const coop_ev_t* e);
@@ -349,10 +363,15 @@ static int setup_net(void) {
     { char v[32]; GetPrivateProfileStringA("coop", "verbindung", "ip", v, sizeof v, ini); g_steam = !_stricmp(v, "steam"); }
     GetPrivateProfileStringA("coop", "steam_partner", "", g_steam_partner, sizeof g_steam_partner, ini);
     g_mode_auto = !_stricmp(mode, "auto");
+    g_teddy_names = (int)GetPrivateProfileIntA("coop", "teddy_namen", 1, ini); g_head_names = (int)GetPrivateProfileIntA("coop", "kopf_namen", 1, ini);
+    g_tp_key = (int)GetPrivateProfileIntA("coop", "teleport_taste", 0x77, ini);   /* Standard F8 */
+    g_hp_pct = (int)GetPrivateProfileIntA("coop", "gegner_leben", 100, ini); if (g_hp_pct < 25) g_hp_pct = 25; if (g_hp_pct > 500) g_hp_pct = 500;
+    g_hp_key_dn = (int)GetPrivateProfileIntA("coop", "leben_taste_minus", 0x78, ini); g_hp_key_up = (int)GetPrivateProfileIntA("coop", "leben_taste_plus", 0x79, ini);
     g_font_idx = (int)GetPrivateProfileIntA("coop", "schrift", 1, ini); g_font_test = (int)GetPrivateProfileIntA("coop", "schrifttest", 0, ini);
     int port = GetPrivateProfileIntA("coop", "port", 27015 + 900, ini);
     g_diag = GetPrivateProfileIntA("coop", "diag_dump", 0, ini);
     g_dlog = GetPrivateProfileIntA("coop", "diag_log", 0, ini);
+    { LARGE_INTEGER q; QueryPerformanceCounter(&q); g_my_sess = (uint32_t)(q.QuadPart ^ (q.QuadPart >> 32)) ^ (GetCurrentProcessId() * 2654435761u); if (!g_my_sess) g_my_sess = 1; }
     g_diag_actors = GetPrivateProfileIntA("coop", "diag_actors", 0, ini);
     g_trace = GetPrivateProfileIntA("coop", "diag_trace", 0, ini);
     g_anim_mode = GetPrivateProfileIntA("coop", "anim_mode", 2, ini);
@@ -391,17 +410,27 @@ static void net_pump(void) {
         if (pk.pose_n > 128 || n < PK_HEADER_SIZE + pk.pose_n * 14) pk.pose_n = 0;
         if (pk.ev_n > EV_PER_PK) pk.ev_n = 0;
         EnterCriticalSection(&g_ev_cs);
+        if (pk.sess != g_peer_sess) {   /* Partner neu gestartet (oder erstes Paket): Ereigniszaehler neu abgleichen */
+            if (g_peer_sess) logf_("Partner-Spiel wurde neu gestartet, Ereignisse werden neu abgeglichen.");
+            g_peer_sess = pk.sess; g_ev_resync = 1; g_ev_recv_last = 0;
+        }
+        if (g_ev_resync && pk.ev_n > 0) { g_ev_recv_last = pk.ev[0].id - 1; g_ev_resync = 0; }
         for (int i = 0; i < pk.ev_n; i++)
             if (pk.ev[i].id == g_ev_recv_last + 1) {
                 g_ev_recv_last++;
                 if (pk.ev[i].kind == 1) save_ev_recv(&pk.ev[i]);
                 else if (pk.ev[i].kind == 2) node_ev_recv(&pk.ev[i]);
-                else if (pk.ev[i].kind == 3 || pk.ev[i].kind == 4) rq_recv(&pk.ev[i]);
+                else if (pk.ev[i].kind == 3 || pk.ev[i].kind == 4 || pk.ev[i].kind == 9 || pk.ev[i].kind == 10 || pk.ev[i].kind == 12 || pk.ev[i].kind == 13) rq_recv(&pk.ev[i]);
+                else if (pk.ev[i].kind == 11) evq_recv(&pk.ev[i]);
+                else if (pk.ev[i].kind == 14) { if (pk.ev[i].level == g_local_level) plank_recv(&pk.ev[i]); }
                 else if (pk.ev[i].kind == 5) { if (pk.ev[i].level == g_local_level) orb_ev_recv(&pk.ev[i]); }
                 else if (pk.ev[i].kind == 6) { if (pk.ev[i].level == g_local_level) gq_recv(&pk.ev[i]); }
                 else if (pk.ev[i].kind == 7) { if (pk.ev[i].level == g_local_level) expl_ev_recv(&pk.ev[i]); }
                 else if (pk.ev[i].kind == 8) { if (pk.ev[i].level == g_local_level) push_ev_recv(&pk.ev[i]); }
-                else if (pk.ev[i].level == g_local_level) dmgq_add(&pk.ev[i]);
+                else {
+                    if ((pk.ev[i].kind >> 8) == 1) kill_add(&pk.ev[i]);   /* Zustand 0 = endgueltig tot */
+                    if (pk.ev[i].level == g_local_level) dmgq_add(&pk.ev[i]);
+                }
             }
         if (pk.ev_ack > g_peer_ack && pk.ev_ack < g_ev_next) g_peer_ack = pk.ev_ack;
         LeaveCriticalSection(&g_ev_cs);
@@ -428,18 +457,21 @@ static void net_pump(void) {
         if (g_ev_next - 1 - g_peer_ack > COOP_EV_RING - 8) g_peer_ack = g_ev_next - 1 - (COOP_EV_RING - 8);
         for (uint32_t id = g_peer_ack + 1; id < g_ev_next && pk.ev_n < EV_PER_PK; id++) pk.ev[pk.ev_n++] = g_ev_ring[id % COOP_EV_RING];
         pk.ev_ack = g_ev_recv_last;
+        pk.sess = g_my_sess;
         LeaveCriticalSection(&g_ev_cs);
         pk.act_n = (uint8_t)act_collect(pk.act, ACT_PER_PK);
         if (read_local(&t)) {
             pk.has_player = 1; pk.x = t.x; pk.y = t.y; pk.z = t.z; pk.yaw = t.yaw;
             char* p = *(char* volatile*)(g_base + RVA_PLAYER_GLOBAL);
             pk.anim_id = *(int32_t*)(p + OFF_ANIMCOMP + 0x50); pk.anim_frame = *(float*)(p + OFF_ANIMCOMP);
+            { uint16_t sec = (uint16_t)*(int32_t*)(p + 0xD4); memcpy(pk.pad, &sec, 2); }
+            pk.pad[2] = (uint8_t)*(int32_t*)(p + 0x1D184);   /* Gestalt (0 Shadow Man, 1 Mike, 3 Duppie ... Cheats) */
             weapon_fill(&pk);
             if (g_myname[0]) memcpy(pk.name, g_myname, sizeof pk.name); else strcpy(pk.name, g_is_host ? "Host" : "Gast");
             pk.name[15] = 0;
             EnterCriticalSection(&g_pose_cs);
             if (GetTickCount64() - g_mypose_time < 500 && g_mypose_n <= 128) {
-                pk.pose_n = (uint16_t)g_mypose_n; memcpy(pk.pose, g_mypose, g_mypose_n * 14);
+                pk.pose_n = (uint16_t)g_mypose_n; pk.pose_pad = (uint16_t)g_mypose_c8; memcpy(pk.pose, g_mypose, g_mypose_n * 14);
             }
             LeaveCriticalSection(&g_pose_cs);
         }
@@ -719,7 +751,7 @@ static void partner_skin_update(void) {
         for (int k = 0; k < 3; k++) { float v = (e[4 + k] - p[k]) * 8.0f; o[4 + k] = (int16_t)(v > 32767 ? 32767 : v < -32767 ? -32767 : v); }
     }
     EnterCriticalSection(&g_pose_cs);
-    memcpy(g_mypose, q, n * 14); g_mypose_n = n; g_mypose_time = GetTickCount64();
+    memcpy(g_mypose, q, n * 14); g_mypose_n = n; g_mypose_c8 = *(size_t*)(comp + 0xC8); g_mypose_time = GetTickCount64();
     LeaveCriticalSection(&g_pose_cs);
     memcpy(g_ownpose, own, n * 64); g_ownpose_n = n;
     if (g_anim_mode == 2 && !partner_visible()) return;
@@ -731,7 +763,9 @@ static void partner_skin_update(void) {
         EnterCriticalSection(&g_pose_cs);
         size_t rn = g_pose_cur_n, rp = g_pose_prev_n;
         ULONGLONG tc = g_pose_cur_t, tp = g_pose_prev_t;
-        if (rn == n) { memcpy(q, g_pose_cur, n * 14); if (rp == n) memcpy(q0, g_pose_prev, n * 14); else memcpy(q0, q, n * 14); }
+        int altok = rn != n && rn > 0 && rn <= 128 && g_alt_model && g_alt_form == (int)g_remote.pad[2] && g_alt_ep == (LONG)g_level_epoch;
+        if (altok) { n = rn; memcpy(q, g_pose_cur, n * 14); if (rp == n) memcpy(q0, g_pose_prev, n * 14); else memcpy(q0, q, n * 14); }
+        else if (rn == n) { memcpy(q, g_pose_cur, n * 14); if (rp == n) memcpy(q0, g_pose_prev, n * 14); else memcpy(q0, q, n * 14); }
         LeaveCriticalSection(&g_pose_cs);
         if (rn != n) {
             static ULONGLONG tw; if (GetTickCount64() - tw > 5000) { tw = GetTickCount64(); logf_("Partner-Haltung: %zu Eintraege empfangen, hier %zu - nicht darstellbar.", rn, n); }
@@ -757,7 +791,7 @@ static void partner_skin_update(void) {
         for (int k = 0; k < 3; k++) d[4 + k] = (o0[4 + k] * (1 - alpha) + o[4 + k] * alpha) / 8.0f + t[k];
         d[7] = 0;
         memcpy(d + 8, d, 8 * sizeof(float));      /* zweites Paar = erstes Paar */
-        for (int k = 0; k < 7; k++) { float df = fabsf(own[i * 16 + k] - own[i * 16 + 8 + k]); if (df > maxd) maxd = df; }
+        if (i < g_ownpose_n) for (int k = 0; k < 7; k++) { float df = fabsf(own[i * 16 + k] - own[i * 16 + 8 + k]); if (df > maxd) maxd = df; }
         memcpy(dst + i * 16, d, 64);
     }
     g_pstream_n = n;
@@ -778,6 +812,12 @@ typedef struct { uint32_t h; int bone, relok; float rel[16]; char snap[0x300]; }
 static wcache_t g_wcache[48]; static int g_nwcache;
 typedef struct { void* mdl; uint32_t h; } mhash_t;
 static mhash_t g_mhash[64]; static int g_nmhash;
+static long g_wcache_ep = -1;
+/* Gemerkte Waffenabbilder enthalten Zeiger auf Modelldaten des Levels. Nach einem Levelwechsel sind sie ungueltig
+   (Absturz im Renderer 0x14034F482 / 0x14049CD56 kurz nach Levelwechsel/Teleport): verwerfen. */
+static void wcache_check(void) {
+    if (g_wcache_ep != (long)g_level_epoch) { g_wcache_ep = (long)g_level_epoch; g_nwcache = 0; g_nmhash = 0; }
+}
 static uint32_t fnv(const char* s) { uint32_t h = 2166136261u; while (*s) { h ^= (uint8_t)*s++; h *= 16777619u; } return h ? h : 1; }
 static int good_str(const char* p) {
     if (!readable(p, 4)) return 0;
@@ -827,6 +867,7 @@ static void qrot(const float* q, const float* v, float* o) {
     for (int k = 0; k < 3; k++) o[k] = v[k] + 2 * w * t1[k] + 2 * t2[k];
 }
 static void wcache_put(uint32_t h, char* o) {
+    wcache_check();
     wcache_t* e = NULL;
     for (int i = 0; i < g_nwcache; i++) if (g_wcache[i].h == h) { e = &g_wcache[i]; break; }
     if (!e) { if (g_nwcache >= 48) return; e = &g_wcache[g_nwcache++]; e->h = h; e->relok = 0; }
@@ -1159,6 +1200,7 @@ static void weapon_partner_draw(void* list, char* o, int h) {
     EnterCriticalSection(&g_pose_cs); vis = (g_remote.wvis >> h) & 1; want = g_remote.whash[h]; LeaveCriticalSection(&g_pose_cs);
     if (!vis) { InterlockedIncrement(&g_wd_novis); return; }
     if (want - VIOL_ID(0) < 2u) return;   /* Violator des Partners: eigener Weg (viol_partner) */
+    wcache_check();
     char* m = NULL;
     for (int i = 0; i < g_nwcache; i++) if (g_wcache[i].h == want) { m = g_wcache[i].snap; break; }
     if (!m && want != g_wown_hash[h]) {   /* Modell hier noch nie gesehen: einmal melden, eigenes Modell zeigen */
@@ -1170,6 +1212,7 @@ static void weapon_partner_draw(void* list, char* o, int h) {
 }
 
 static void pdraw(void* list, char* o, int slot, char* snap) {   /* Kopie eines starren Modells an die Partnerhand setzen und zeichnen */
+    if (GetTickCount64() - g_player_since_g < 3000) return;   /* nicht direkt nach dem Laden eines Levels */
     if (!g_pslot || g_frame_counter - g_pready_frame > 1 || g_ownpose_n != g_pstream_n || !g_pstream_n) { if (slot >= 2) InterlockedIncrement(&g_wd_gate); return; }
     if (slot >= 2) InterlockedIncrement(&g_wd_drawn);
     {
@@ -1213,8 +1256,12 @@ static void pdraw(void* list, char* o, int slot, char* snap) {   /* Kopie eines 
 typedef void (*aitick_t)(void*);
 static aitick_t g_orig_aitick;
 #define MAX_ACTORS 512
-typedef struct { char* obj; uintptr_t vt; float sx, sy, sz; ULONGLONG last_seen; float lasthp; int laststate; int own; int anim, aloop, aforce; float ablend; uint16_t aseq; int applied_aseq; float last_set_yaw; int frozen; int must_die; } actor_t;
+typedef struct { char* obj; uintptr_t vt; float sx, sy, sz; ULONGLONG last_seen; float lasthp; int laststate; int own; int anim, aloop, aforce; float ablend; uint16_t aseq; int applied_aseq; float last_set_yaw; int frozen; int must_die; int hp_pct; } actor_t;
 static actor_t g_actors[MAX_ACTORS]; static int g_nactors; static LONG g_actor_epoch = -1;
+/* Kill-Liste: beim Partner gestorbene Gegner dieses Levels. Wird hier ein passender Gegner (Klasse + Startposition) lebend aktiv, stirbt er sofort. */
+typedef struct { uint32_t vt, lvl; float sx, sy, sz; } kill_t;
+#define KILL_MAX 256
+static kill_t g_kill[KILL_MAX]; static volatile int g_kill_n; static LONG g_kill_epoch = -1;
 
 static const char* class_name(uintptr_t vt) {   /* MSVC-RTTI: vtable[-1] -> COL -> TypeDescriptor-Name ".?AV...@@" */
     if (vt - g_base > 0x1100000) return "?";
@@ -1253,10 +1300,17 @@ static void actor_seen(char* a) {
         actor_t* t = &g_actors[g_nactors++];
         t->obj = a; t->vt = *(uintptr_t*)a; t->sx = *(float*)(a + 0x20); t->sy = *(float*)(a + 0x24); t->sz = *(float*)(a + 0x28);
         t->lasthp = *(float*)(a + 0x2D8); t->laststate = *(int*)(a + 0x300); t->own = 1; t->anim = -1; t->aseq = 0; t->applied_aseq = -1;
+        t->hp_pct = 100;
         ahash_put(a, g_nactors - 1);
         if (g_diag_actors) logf_("Figur #%d %p %s bei (%.0f %.0f %.0f) Zustand %d Leben %.0f Winkel %.2f/%.2f", i, a, class_name(t->vt), t->sx, t->sy, t->sz, *(int*)(a + 0x300), t->lasthp, *(float*)(a + 0x18), *(float*)(a + 0x1C));
     }
     g_actors[i].last_seen = now;
+    if (g_actors[i].hp_pct != g_hp_pct) {   /* Gegner-Leben skalieren (nicht Govis); bei Aenderung der Einstellung lebende Gegner nachskalieren */
+        float hp = *(float*)(a + 0x2D8); const char* cn = class_name(g_actors[i].vt);
+        if (hp > 0.0f && *(int*)(a + 0x300) != 0 && !(cn && strstr(cn, "Govi")))
+            *(float*)(a + 0x2D8) = hp * (float)g_hp_pct / (float)g_actors[i].hp_pct;
+        g_actors[i].hp_pct = g_hp_pct;
+    }
     if (g_diag_actors) {
         float hp = *(float*)(a + 0x2D8); int st = *(int*)(a + 0x300);
         if (hp != g_actors[i].lasthp || (st != g_actors[i].laststate && hp <= 0))
@@ -1365,6 +1419,15 @@ static void hook_setanim(char* comp, int anim, float blend, int loop, uint8_t fo
     }
     g_setanim_tramp(comp, anim, blend, loop, force);
 }
+/* Animationsnummer gegen die Animationsliste der Komponente pruefen (comp+0x80 -> {+8 Daten, +0x10 Anzahl}).
+   Eine fremde Nummer ausserhalb der Liste lief in 0x1402C61C0 in einen Absturz (z. B. Marrow Gates bei unterschiedlichem Stand). */
+static int anim_valid(char* comp, int anim) {
+    if (anim < 0 || !readable(comp + 0x80, 0x20)) return 0;
+    char* lst = *(char**)(comp + 0x80);
+    if (!lst || !*(char**)(comp + 0x88) || !*(char**)(comp + 0x98) || !readable(lst, 0x18)) return 0;
+    uint64_t n = *(uint64_t*)(lst + 0x10);
+    return (uint64_t)anim < n && n < 100000;
+}
 static int install_setanim_hook(void) {
     unsigned char* f = (unsigned char*)(g_base + RVA_SETANIM);
     static const unsigned char pro[15] = { 0x48,0x8B,0xC4, 0x44,0x89,0x48,0x20, 0x89,0x50,0x10, 0x55, 0x56, 0x57, 0x41,0x54 };
@@ -1413,6 +1476,19 @@ static void hook_aitick(void* a) {
     if (idx >= 0) { const char* cn = class_name(g_actors[idx].vt); is_static = cn && strstr(cn, "Govi"); if (is_static) g_actors[idx].own = 1; }
     int freeze = idx >= 0 && !is_static && g_anim_mode == 2 && g_puppets_on && !g_actors[idx].own && *(float*)((char*)a + 0x2D8) > 0;
     uint32_t fl_old = 0;
+    if (idx >= 0 && !g_actors[idx].must_die && g_kill_n) {
+        char* c = (char*)a; float hp = *(float*)(c + 0x2D8); int st = *(int*)(c + 0x300);
+        AcquireSRWLockExclusive(&g_act_lock);
+        actor_t* t = &g_actors[idx]; uint32_t vt = (uint32_t)(t->vt - g_base + 0x140000000ull);
+        for (int i = 0; i < g_kill_n; i++) {
+            kill_t* k = &g_kill[i]; float dx = k->sx - t->sx, dy = k->sy - t->sy, dz = k->sz - t->sz;
+            if (k->vt != vt || k->lvl != g_local_level || dx*dx + dy*dy + dz*dz >= 32.0f * 32.0f) continue;
+            g_kill[i] = g_kill[--g_kill_n];
+            if (hp > 0.0f && st != 0) { t->must_die = 1; logf_("Kill-Liste: %s beim Partner schon tot, stirbt hier", class_name(t->vt)); }
+            break;
+        }
+        ReleaseSRWLockExclusive(&g_act_lock);
+    }
     if (idx >= 0 && g_actors[idx].must_die) {   /* beim Partner tot: sobald hier wieder Leben > 0 (Betaeubung), toedlichen Treffer einspeisen */
         char* c = (char*)a; float hp = *(float*)(c + 0x2D8); int st = *(int*)(c + 0x300);
         if (st == 0) g_actors[idx].must_die = 0;
@@ -1502,7 +1578,7 @@ static void hook_aitick(void* a) {
             }
             m[12] = *(float*)(c + 0x20); m[13] = *(float*)(c + 0x24); m[14] = *(float*)(c + 0x28);
         }
-        if (g_setanim_ok && r->anim >= 0 && r->aseq != t->applied_aseq) {
+        if (g_setanim_ok && r->anim >= 0 && r->aseq != t->applied_aseq && anim_valid(c + 0x438, r->anim)) {
             t->applied_aseq = r->aseq;
             t_applying = 1; g_setanim_tramp(c + 0x438, r->anim, r->ablend, r->aloop, 1); t_applying = 0;
             InterlockedIncrement(&g_anim_applied);
@@ -1525,6 +1601,18 @@ typedef struct { uint32_t vt; float sx, sy, sz, amount; int32_t hit[3]; ULONGLON
 #define DMGQ_MAX 64
 static dmgq_t g_dmgq[DMGQ_MAX]; static volatile LONG g_dmgq_n;
 static LONG g_dmg_sent, g_dmg_applied;
+static void kill_add(const coop_ev_t* e) {   /* Netz-Thread: beim Partner endgueltig tot -> Kill-Liste (auch anderes Level / hier noch nicht aktiv) */
+    AcquireSRWLockExclusive(&g_act_lock);
+    for (int i = 0; i < g_kill_n; i++) {
+        kill_t* k = &g_kill[i]; float dx = k->sx - e->sx, dy = k->sy - e->sy, dz = k->sz - e->sz;
+        if (k->vt == e->vt && k->lvl == e->level && dx*dx + dy*dy + dz*dz < 32.0f * 32.0f) { ReleaseSRWLockExclusive(&g_act_lock); return; }
+    }
+    if (g_kill_n >= KILL_MAX) { memmove(g_kill, g_kill + 1, (KILL_MAX - 1) * sizeof *g_kill); g_kill_n = KILL_MAX - 1; }
+    kill_t* k = &g_kill[g_kill_n++]; k->vt = e->vt; k->lvl = e->level; k->sx = e->sx; k->sy = e->sy; k->sz = e->sz;
+    int n = g_kill_n;
+    ReleaseSRWLockExclusive(&g_act_lock);
+    logf_("Kill-Liste: %s im Level %u beim Partner gestorben (%d Eintraege)", class_name(e->vt + g_base - 0x140000000ull), e->level, n);
+}
 static void dmgq_add(const coop_ev_t* e) {   /* Netz-Thread */
     AcquireSRWLockExclusive(&g_act_lock);
     ULONGLONG now = GetTickCount64();
@@ -1533,6 +1621,7 @@ static void dmgq_add(const coop_ev_t* e) {   /* Netz-Thread */
         if (now - g_dmgq[i].t < 30000) g_dmgq[w++] = g_dmgq[i];
         else logf_("Gegnerschaden verworfen (Gegner nicht aktiv): %s %.1f", class_name(g_dmgq[i].vt + g_base - 0x140000000ull), g_dmgq[i].amount);
     if (w < DMGQ_MAX) { dmgq_t* q = &g_dmgq[w++]; q->vt = e->vt; q->sx = e->sx; q->sy = e->sy; q->sz = e->sz; q->amount = e->amount; memcpy(q->hit, e->hit, 12); q->t = now; q->st = (int)(e->kind >> 8) - 1; }
+
     g_dmgq_n = w;
     ReleaseSRWLockExclusive(&g_act_lock);
 }
@@ -1643,14 +1732,20 @@ static void hook_render_player(void* rend, void* obj, void* r8, void* comp) {
     g_orig_render(rend, obj, r8, comp);
     InterlockedIncrement(&g_rcalls); g_last_render_t = GetTickCount64();
     if (!g_pslot || g_frame_counter - g_pready_frame > 1 || !comp) return;
+    if (GetTickCount64() - g_player_since_g < 3000) return;   /* nicht direkt nach dem Laden eines Levels */
     char* pc = (char*)comp;
-    if (*(size_t*)(pc + 0x188) != g_pstream_n) return;
+    int alt = *(size_t*)(pc + 0x188) != g_pstream_n;
+    if (alt && !(g_alt_model && g_alt_skel && g_alt_form == (int)g_remote.pad[2] && g_alt_ep == (LONG)g_level_epoch)) return;
     static char pc2[0x200];
     memcpy(pc2, pc, 0x1A0);
     *(float**)(pc2 + 0x180) = g_pstream;
+    if (alt) {
+        size_t c8 = g_remote.pose_pad; if (!c8 || c8 > g_pstream_n) c8 = g_pstream_n;
+        *(size_t*)(pc2 + 0xC8) = c8; *(size_t*)(pc2 + 0xE0) = g_pstream_n - c8; *(size_t*)(pc2 + 0x188) = g_pstream_n;
+    }
     {   /* Knochenpositionen (+0x40) fuer die Sichtbarkeitspruefung auf den Partner setzen */
         static char* fb; static size_t fb_n;
-        size_t nb = *(size_t*)(pc + 0xC8);
+        size_t nb = *(size_t*)(pc2 + 0xC8);
         if (nb && nb <= g_pstream_n) {
             if (fb_n < nb) { if (fb) _aligned_free(fb); fb = (char*)_aligned_malloc(nb * 0x180, 16); fb_n = fb ? nb : 0; if (fb) memset(fb, 0, nb * 0x180); }
             if (fb) {
@@ -1661,10 +1756,226 @@ static void hook_render_player(void* rend, void* obj, void* r8, void* comp) {
     }
     *(uint16_t*)(pc2 + 0x198) = g_pslot;
     InterlockedIncrement(&g_rdraws);
+    if (alt) {
+        char* o = (char*)obj; void* m0 = *(void**)(o + 0x118); void* t0 = *(void**)(o + 0x110);
+        *(void**)(o + 0x118) = g_alt_model; if (g_alt_tex) *(void**)(o + 0x110) = g_alt_tex;   /* nie NULL: 0x14034F460 liest Texturen ohne Pruefung */
+        g_orig_render(rend, obj, g_alt_skel ? g_alt_skel : r8, pc2);   /* r8 = Skelett (Spieler+0x1D0E0): Knotenzuordnung +0x90/+0x98 */
+        *(void**)(o + 0x118) = m0; *(void**)(o + 0x110) = t0;
+        return;
+    }
     g_orig_render(rend, obj, r8, pc2);
 }
 
 static void game_tick_inner(void);
+/* Teleport zum Partner (Taste coopmod.ini teleport_taste, Standard F8), nur im selben Level.
+   0x140460E40(Spieler, Position, Sektor) setzt Position, Sektor (+0xD4) und Kamera wie beim Spiel-Warp. */
+static const char g_hp_cvname[] = "coop_gegner_leben";
+static const char* hp_label(void); static void hp_btn_text(void);
+static void hp_set(int pct, int send) {
+    if (pct < 25) pct = 25; if (pct > 500) pct = 500;
+    g_hp_pct = pct;
+    snprintf(g_osd, sizeof g_osd, "%s: %d %%", hp_label(), pct); hp_btn_text(); g_osd_until = GetTickCount64() + 3000;
+    logf_("Gegner-Leben auf %d %% gesetzt%s", pct, send ? ", an Partner gesendet" : " (vom Partner)");
+    if (send && g_have_peer) { coop_ev_t e = {0}; e.kind = 13; e.level = g_local_level; e.vt = (uint32_t)pct; ev_push_raw(&e); }
+    if (send) { char ini[MAX_PATH], v[16]; snprintf(ini, sizeof ini, "%scoopmod.ini", g_dir); snprintf(v, sizeof v, "%d", pct); WritePrivateProfileStringA("coop", "gegner_leben", v, ini); }
+}
+static void hp_sync_host(void) {   /* Host gibt beim Verbinden seine Einstellung vor */
+    static uint32_t done;
+    if (!g_is_host || !g_have_peer || !g_peer_sess || done == g_peer_sess) return;
+    done = g_peer_sess;
+    coop_ev_t e = {0}; e.kind = 13; e.level = g_local_level; e.vt = (uint32_t)g_hp_pct; ev_push_raw(&e);
+    logf_("Gegner-Leben %d %% an Gast gesendet", g_hp_pct);
+}
+static void hp_keys(void) {
+    static int wd, wu;
+    int dn = g_hp_key_dn > 0 && g_hp_key_dn < 0xFF && (GetAsyncKeyState(g_hp_key_dn) & 0x8000);
+    int up = g_hp_key_up > 0 && g_hp_key_up < 0xFF && (GetAsyncKeyState(g_hp_key_up) & 0x8000);
+    int pd = dn && !wd, pu = up && !wu; wd = dn; wu = up;
+    if (!pd && !pu) return;
+    DWORD pid = 0; HWND fg = GetForegroundWindow(); if (fg) GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId()) return;
+    hp_set(g_hp_pct + (pu ? 25 : -25), 1);
+}
+/* Test-Tasten (nur im aktiven Fenster): Strg+F11 = alle vier Gads, Strg+F12 = naechstes Secret.
+   Die normale Flag-/Secret-Abgleichung schickt das dann an den Partner. */
+static char* flag_mgr(int* nb);
+static void test_keys(void) {
+    static int w11, w12;
+    int ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+    int k11 = ctrl && (GetAsyncKeyState(VK_F11) & 0x8000), k12 = ctrl && (GetAsyncKeyState(VK_F12) & 0x8000);
+    int p11 = k11 && !w11, p12 = k12 && !w12; w11 = k11; w12 = k12;
+    if (!p11 && !p12) return;
+    DWORD pid = 0; HWND fg = GetForegroundWindow(); if (fg) GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId()) return;
+    char* me = *(char* volatile*)(g_base + RVA_PLAYER_GLOBAL);
+    if (!me || in_main_menu(me)) return;
+    if (p11) {
+        int nb; char* mgr = flag_mgr(&nb); if (!mgr) return;
+        void** vt = *(void***)mgr;
+        for (int i = 0x43; i <= 0x46; i++) ((void (*)(char*, int))vt[1])(mgr, i);
+        ((void (*)(char*))(g_base + 0x459C00))(me);
+        snprintf(g_osd, sizeof g_osd, "Test: alle Gads erhalten"); g_osd_until = GetTickCount64() + 3000;
+        logf_("Test: alle Gads gesetzt (CF_GOTTOUCHGAD..CF_GOTPOIGNE), Kraefte neu berechnet");
+    } else {
+        uint32_t* sp = (uint32_t*)(g_base + 0xF9C1E8); int b = 0;
+        while (b < 32 && ((*sp >> b) & 1)) b++;
+        if (b < 32) *sp |= 1u << b;
+        snprintf(g_osd, sizeof g_osd, "Test: Secret %d gesetzt", b); g_osd_until = GetTickCount64() + 3000;
+        logf_("Test: Secret-Bit %d gesetzt (jetzt %08x)", b, *sp);
+    }
+}
+static void alt_form_tick(void) {   /* Spiel-Thread: Modell der Partner-Gestalt laden, wenn sie von der eigenen abweicht */
+    char* me = *(char* volatile*)(g_base + RVA_PLAYER_GLOBAL);
+    if (!me || in_main_menu(me) || !g_remote.has_player || GetTickCount64() - g_player_since_g < 3000) return;
+    int rf = g_remote.pad[2], mf = *(int*)(me + 0x1D184);
+    if (rf == mf || rf < 0 || rf >= 12) return;
+    if (g_alt_form == rf && g_alt_ep == (LONG)g_level_epoch) return;
+    static int tried_form = -1; static LONG tried_ep = -2;
+    if (tried_form == rf && tried_ep == (LONG)g_level_epoch) return;   /* hoechstens einmal je Gestalt und Level versuchen */
+    tried_form = rf; tried_ep = (LONG)g_level_epoch;
+    const char* msh = *(const char**)(g_base + 0x6B7460 + rf * 0x18);
+    const char* tex = *(const char**)(g_base + 0x6B7460 + rf * 0x18 + 0x10);
+    uint8_t notex = *(uint8_t*)(g_base + 0x6B7448 + rf);
+    if (!msh) return;
+    const char* skn = *(const char**)(g_base + 0x6B7460 + rf * 0x18 + 8);
+    /* wie 0x140459250: Netz (+0x108, Lader 0x140336110) und Skelett (Lader 0x1403379E0) laden und verknuepfen, dann Zeichenmodell */
+    void* rm0 = ((void* (*)(void))(g_base + 0x2E27F0))();
+    void* mesh = ((void* (*)(void*, const char*, void*))(g_base + 0x2E0D20))(rm0, msh, (void*)(g_base + 0x336110));
+    void* sk = skn ? ((void* (*)(void*, const char*, void*))(g_base + 0x2E0D20))(rm0, skn, (void*)(g_base + 0x3379E0)) : NULL;
+    if (mesh && sk) {
+        ((void (*)(void*, void*))(g_base + 0x3310B0))(sk, mesh);
+        ((void (*)(void*, void*))(g_base + 0x330BD0))(sk, mesh);
+    }
+    logf_("Partner-Gestalt %d: Netz %p, Skelett %p (%s)", rf, mesh, sk, skn ? skn : "-");
+    struct { char* p; size_t len, cap; } str;
+    str.p = ((char* (*)(size_t))(g_base + 0x5FF330))(0x20); if (!str.p) return;
+    memset(str.p, 0, 0x20); str.len = 0; str.cap = 0x20;
+    ((void (*)(void*, const char*, size_t))(g_base + 0x1A6610))(&str, msh, strlen(msh));
+    void* model = ((void* (*)(void*, void*))(g_base + 0x4AA870))(&str, mesh);
+    ((void (*)(void*))(g_base + 0x5FF2FC))(str.p);
+    if (!model) { logf_("Partner-Gestalt %d: Modell %s nicht geladen", rf, msh); return; }
+    InterlockedIncrement((LONG*)((char*)model + 0x30));
+    void* t = NULL; char sdir[64];
+    if (notex || !tex) {   /* Shadow-Man-Gestalten: Texturen je nach Gad-Stufe, wie 0x140459D50 */
+        unsigned g = *(unsigned*)((char* (*)(void))(g_base + RVA_GAMEFLAGS_GET))(); if (g > 7) g = 0;
+        snprintf(sdir, sizeof sdir, rf == 11 ? "anims/ns_shad/beta/tga/gad%u/" : "anims/ns_shad/tga/gad%u/", g);
+        tex = sdir;
+    }
+    {
+        void* rm = ((void* (*)(void))(g_base + 0x2E27F0))();
+        t = ((void* (*)(void*, const char*, void*))(g_base + 0x2E0D20))(rm, tex, (void*)(g_base + 0x34F750));
+    }
+    g_alt_tex = t; g_alt_skel = sk; g_alt_model = model; g_alt_ep = (LONG)g_level_epoch; g_alt_form = rf;
+    logf_("Partner-Gestalt %d (hier %d): Modell %s geladen%s%s", rf, mf, msh, t ? ", Texturen " : "", t ? tex : "");
+}
+/* ---- Menuepunkt "Gegner-Leben" unter Optionen > Spiel ----
+   Eigene Konsolenvariable coop_gegner_leben (Konstruktor 0x1401B7CE0), nur in die Hash-Tabelle des
+   Variablen-Managers (0x140F636F8) eingehaengt, nicht in die Liste (deren Laenge ist der Hash-Teiler).
+   Die Seite "Spiel" (0x140CD41C0) bekommt einen Aufbau-Rueckruf (+0x40), der einen Schieberegler einfuegt. */
+static char g_hpcv[0x100] __attribute__((aligned(16))); static int g_hpcv_ok;
+static const char* g_hpstep[6] = { "25" };
+static void hp_cvar_make(void) {
+    if (g_hpcv_ok) return;
+    char* mgr = (char*)(g_base + 0xF636F8);
+    ((void* (*)(void*, const char*))(g_base + 0x1B6BE0))(mgr, "r_fov");   /* baut die Hash-Tabelle, falls noch nicht geschehen */
+    if (!*(void**)(mgr + 0x18) || !*(void**)(mgr + 8)) return;
+    void* tail = *(void**)(mgr + 8); uint32_t cnt = *(uint32_t*)(mgr + 0x10);
+    char def[16]; snprintf(def, sizeof def, "%d", g_hp_pct);
+    static char defs[16]; memcpy(defs, def, sizeof defs);
+    ((void* (*)(void*, const char*, const char*, const char*, int, float, float, int, void*))(g_base + 0x1B7CE0))
+        (g_hpcv, g_hp_cvname, defs, "Coop: enemy health in percent", 0, 0.0f, 500.0f, 1, NULL);
+    *(void**)(mgr + 8) = tail; *(uint32_t*)(mgr + 0x10) = cnt; *(void**)((char*)tail + 0x30) = NULL;   /* Liste unveraendert lassen */
+    uint32_t h = *(uint32_t*)(g_hpcv + 0x40); void** bk = *(void***)(mgr + 0x18);
+    *(void**)(g_hpcv + 0x38) = bk[h % cnt]; bk[h % cnt] = g_hpcv;
+    g_hpcv_ok = 1;
+    logf_("Menue: Variable coop_gegner_leben angelegt (%s)", ((void* (*)(void*, const char*))(g_base + 0x1B6BE0))(mgr, "coop_gegner_leben") == g_hpcv ? "gefunden" : "NICHT gefunden");
+}
+static float hp_cvar_get(void) { return ((float (*)(void*, int))(g_base + 0x1B8540))(g_hpcv, 0); }
+static void hp_cvar_set(int v) { ((void (*)(void*, float, int, int))(g_base + 0x1B6990))(g_hpcv, (float)v, 0, *(int*)(g_base + 0xD83890)); }
+static const char* hp_label(void) {   /* Sprache des Spiels (g_language, 0x140D851F0), sonst Windows-Sprache */
+    const char* lang = NULL;
+    char** v = *(char***)(g_base + 0xD851F0 + 0x60);
+    if (v && *v && **v) lang = *v;
+    int id = lang ? 0 : (GetUserDefaultUILanguage() & 0x3FF);
+    if ((lang && !_strnicmp(lang, "ger", 3)) || (lang && !_strnicmp(lang, "deu", 3)) || id == 0x07) return "Gegner-Leben (Koop)";
+    if ((lang && !_strnicmp(lang, "fre", 3)) || (lang && !_strnicmp(lang, "fra", 3)) || id == 0x0C) return "Vie des ennemis (coop)";
+    if ((lang && !_strnicmp(lang, "ita", 3)) || id == 0x10) return "Vita dei nemici (coop)";
+    if ((lang && !_strnicmp(lang, "spa", 3)) || (lang && !_strnicmp(lang, "esp", 3)) || id == 0x0A) return "Vida de enemigos (coop)";
+    return "Enemy Health (Co-op)";
+}
+static char g_hp_btn[80];
+static void hp_btn_text(void) { snprintf(g_hp_btn, sizeof g_hp_btn, "%s: %d%%", hp_label(), g_hp_pct); }
+static void hp_btn_press(int a) { (void)a; int v = g_hp_pct + 25; if (v > 500) v = 25; hp_set(v, 1); if (g_hpcv_ok) hp_cvar_set(v); hp_btn_text(); }
+static void hp_insert(char* page, const char* before, int button) {
+    hp_cvar_make();
+    if (!g_hpcv_ok) return;
+    hp_cvar_set(g_hp_pct);
+    char** arr = (char**)(page + 0x18); uint32_t cap = *(uint32_t*)(page + 0x20), n = *(uint32_t*)(page + 0x24);
+    for (uint32_t i = 0; i < n; i++) if (*(const char**)(*arr + i * 0x58 + 0x20) == g_hp_cvname || *(const char**)(*arr + i * 0x58) == g_hp_btn) { hp_btn_text(); if (!button) *(const char**)(*arr + i * 0x58) = hp_label(); return; }
+    if (n + 1 >= cap) { ((void (*)(void*, uint32_t))(g_base + 0x412F10))(arr, cap + 1); cap = *(uint32_t*)(page + 0x20); }
+    if (n + 1 > cap || !*arr) return;
+    uint32_t at = n;
+    for (uint32_t i = 0; i < n; i++) { const char* l = *(const char**)(*arr + i * 0x58); if (l && !strcmp(l, before)) { at = i; break; } }
+    memmove(*arr + (at + 1) * 0x58, *arr + at * 0x58, (n - at) * 0x58);
+    char* it = *arr + at * 0x58; memset(it, 0, 0x58);
+    if (button) {   /* Pausenmenue: zentrierter Knopf "Name: 100%", jeder Druck +25 % (nach 500 wieder 25) */
+        hp_btn_text();
+        *(const char**)(it + 0x00) = g_hp_btn; *(void**)(it + 0x10) = (void*)hp_btn_press; *(int*)(it + 0x18) = -1;
+        *(uint32_t*)(page + 0x24) = n + 1;
+        logf_("Menue: Knopf Gegner-Leben eingefuegt (Position %u von %u)", at, n + 1);
+        return;
+    }
+    *(const char**)(it + 0x00) = hp_label();
+    *(int*)(it + 0x18) = 1;                       /* Schieberegler */
+    *(const char**)(it + 0x20) = g_hp_cvname;
+    *(void**)(it + 0x28) = (void*)g_hpstep;      /* Schrittweite als Text */
+    *(float*)(it + 0x38) = 0.0f; *(float*)(it + 0x3C) = 500.0f;   /* 0..500 in 20 Schritten = genau 25er; unter 25 wird auf 25 gesetzt */
+    *(int*)(it + 0x40) = 2; *(float*)(it + 0x44) = 100.0f;
+    *(uint32_t*)(page + 0x24) = n + 1;
+    logf_("Menue: Punkt Gegner-Leben eingefuegt (Position %u von %u, vor %s)", at, n + 1, before);
+}
+static void __fastcall hp_page_build(char* page) { hp_insert(page, "$m_go_back", 0); }
+static void (*g_pause_build_orig)(char*);
+static void __fastcall hp_pause_build(char* page) { g_pause_build_orig(page); hp_insert(page, "$m_return_title", 1); }
+static void hp_menu_tick(void) {
+    static int hooked;
+    if (!hooked) {
+        void** cb = (void**)(g_base + 0xCD41C0 + 0x40);
+        if (*cb == NULL) { *cb = (void*)hp_page_build; logf_("Menue: Aufbau-Rueckruf fuer Seite Spiel gesetzt"); }
+        else logf_("Menue: Seite Spiel hat schon einen Rueckruf %p, kein Menuepunkt", *cb);
+        void** pb = (void**)(g_base + 0xCD4DC0 + 0x40);   /* Pausenmenue (Esc), Aufbau 0x14040F060 */
+        if (*pb == (void*)(g_base + 0x40F060)) { g_pause_build_orig = (void (*)(char*))*pb; *pb = (void*)hp_pause_build; logf_("Menue: Pausenmenue erweitert"); }
+        else logf_("Menue: Pausenmenue-Rueckruf unerwartet %p", *pb);
+        hooked = 1;
+    }
+    if (!g_hpcv_ok) return;
+    static int last = -1;
+    int v = (int)(hp_cvar_get() + 0.5f); v = (v + 12) / 25 * 25; if (v > 500) v = 500;
+    if (last < 0) last = g_hp_pct;
+    if (v != g_hp_pct && v != last) { hp_set(v, 1); if (g_hp_pct != v) hp_cvar_set(g_hp_pct); }   /* im Menue geaendert */
+    else if (v != g_hp_pct) hp_cvar_set(g_hp_pct);         /* per Taste oder vom Partner geaendert */
+    last = g_hp_pct;
+}
+static void tp_tick(ULONGLONG now) {
+    hp_keys(); hp_sync_host(); hp_menu_tick(); alt_form_tick();
+    static int was; static ULONGLONG last;
+    if (g_tp_key <= 0 || g_tp_key > 0xFE) return;
+    int down = (GetAsyncKeyState(g_tp_key) & 0x8000) != 0;
+    int press = down && !was; was = down;
+    if (!press) return;
+    DWORD pid = 0; HWND fg = GetForegroundWindow(); if (fg) GetWindowThreadProcessId(fg, &pid);
+    if (pid != GetCurrentProcessId()) return;   /* beide Spiele laufen evtl. auf einem PC: nur das aktive Fenster */
+    if (now - last < 2000) return;
+    char* me = *(char* volatile*)(g_base + RVA_PLAYER_GLOBAL);
+    if (!me || in_main_menu(me) || now - g_player_since_g < 3000) return;
+    float x, y, z;
+    if (!partner_pos(&x, &y, &z)) { logf_("Teleport: Partner nicht im selben Level oder nicht verbunden"); con_print("Teleport: Partner nicht im selben Level"); return; }
+    uint16_t sec; memcpy(&sec, g_remote.pad, 2);
+    float pos[3] = { x, y + 10.0f, z };
+    last = now;
+    ((void (*)(char*, float*, int))(g_base + 0x460E40))(me, pos, (int)sec);
+    logf_("Teleport zum Partner: (%.0f %.0f %.0f) Sektor %u", x, y, z, sec);
+}
 static volatile int g_in_tick;
 static void game_tick(void) {
     if (g_in_tick) return;   /* keine Wiedereintritte (z. B. waehrend Dialogen) */
@@ -1701,10 +2012,21 @@ static void diag_dump_player(void) {
    Abgleich: Tabelle regelmaessig mit Schattenkopie vergleichen, Aenderungen senden, empfangene direkt eintragen. */
 #define RVA_SAVEMGR 0xF9C680
 typedef struct { float x, y, z; int32_t lvl, type, state; } save_ent_t;
+static void live_request(const save_ent_t* k, int liveval);
+static struct { int type; float x, y, z; char* obj; ULONGLONG t; } g_setobj[16]; static int g_setobj_n;   /* zuletzt per Objekt gesetzte Zustaende */
+static int setobj_live(const save_ent_t* k) {   /* aktueller Wert +0x120 des Objekts, das den Eintrag gesetzt hat, +1 (0 = unbekannt) */
+    for (int i = 0; i < g_setobj_n; i++)
+        if (g_setobj[i].type == k->type && fabsf(g_setobj[i].x - k->x) < 1.0f && fabsf(g_setobj[i].y - k->y) < 1.0f && fabsf(g_setobj[i].z - k->z) < 1.0f
+            && GetTickCount64() - g_setobj[i].t < 5000 && readable(g_setobj[i].obj, 0x130)) return *(int*)(g_setobj[i].obj + 0x120) + 1;
+    return 0;
+}
 static save_ent_t g_save_shadow[0x800]; static int g_save_shadow_n = -1;
 static CRITICAL_SECTION g_saveq_cs; static int g_saveq_init;
 static coop_ev_t g_saveq[256]; static int g_saveq_n;
 static LONG g_save_sent, g_save_applied;
+/* Vom Partner uebernommene Eintraege 8 s lang schuetzen: ein hier schon geladenes Objekt (z. B. das Seil) schreibt sonst
+   seinen alten Zustand zurueck und macht den Fortschritt bei beiden rueckgaengig. */
+static struct { save_ent_t e; ULONGLONG t; } g_prot[32]; static int g_prot_n;
 static void save_ev_recv(const coop_ev_t* e) {   /* Netz-Thread */
     if (!g_saveq_init) return;
     EnterCriticalSection(&g_saveq_cs);
@@ -1733,6 +2055,9 @@ static void save_sync_tick(void) {   /* Spiel-Thread */
         else if (n < 0x800) { tab[n] = k; *pn = n + 1; i = n; }
         else continue;
         InterlockedIncrement(&g_save_applied);
+        live_request(&k, e->hit[2]);
+        {   int slot = g_prot_n < 32 ? g_prot_n++ : (int)(GetTickCount64() % 32);
+            g_prot[slot].e = k; g_prot[slot].t = GetTickCount64(); }
         logf_("Fortschritt vom Partner: Typ %d Level %d Pos (%.0f %.0f %.0f) Zustand %d", k.type, k.lvl, k.x, k.y, k.z, k.state);
         /* Schattenkopie mitziehen, damit es nicht zurueckgesendet wird */
         if (g_save_shadow_n >= 0) {
@@ -1762,9 +2087,18 @@ static void save_sync_tick(void) {   /* Spiel-Thread */
             g_save_shadow[i].x == tab[i].x && g_save_shadow[i].y == tab[i].y && g_save_shadow[i].z == tab[i].z) j = i;   /* schneller Weg: gleiche Stelle */
         else j = save_find(g_save_shadow, g_save_shadow_n, &tab[i]);
         if (j >= 0 && g_save_shadow[j].state == tab[i].state) continue;
+        {   int prot = -1; ULONGLONG nw = GetTickCount64();
+            for (int q = 0; q < g_prot_n; q++) if (nw - g_prot[q].t < 8000 && save_find(&g_prot[q].e, 1, &tab[i]) == 0) { prot = q; break; }
+            if (prot >= 0 && g_prot[prot].e.state != tab[i].state) {
+                logf_("Rueckfall verhindert: Typ %d Pos (%.0f %.0f %.0f) Zustand %d -> bleibt %d (vom Partner)", tab[i].type, tab[i].x, tab[i].y, tab[i].z, tab[i].state, g_prot[prot].e.state);
+                tab[i].state = g_prot[prot].e.state;
+                if (j >= 0) g_save_shadow[j].state = tab[i].state;
+                continue;
+            }
+        }
         coop_ev_t e = {0};
         e.kind = 1; e.level = g_local_level; e.vt = (uint32_t)tab[i].type; e.sx = tab[i].x; e.sy = tab[i].y; e.sz = tab[i].z;
-        e.hit[0] = tab[i].lvl; e.hit[1] = tab[i].state;
+        e.hit[0] = tab[i].lvl; e.hit[1] = tab[i].state; e.hit[2] = setobj_live(&tab[i]);
         ev_push_raw(&e); sent++; InterlockedIncrement(&g_save_sent);
         logf_("Eigener Fortschritt gesendet: Typ %d Level %d Pos (%.0f %.0f %.0f) Zustand %d", tab[i].type, tab[i].lvl, tab[i].x, tab[i].y, tab[i].z, tab[i].state);
         if (j >= 0) g_save_shadow[j].state = tab[i].state; else if (g_save_shadow_n < 0x800) g_save_shadow[g_save_shadow_n++] = tab[i];
@@ -1947,6 +2281,21 @@ typedef void (*v0_t)(void);
 static v0_t g_orig_txtcb;
 typedef void (*txt_t)(void* ctx, void* unused, const char* s, float x, float y, float scale, char flag, float a, float b, uint32_t* c1, uint32_t* c2);
 typedef void (*canvas_t)(void* obj, void* font, float w, float h);
+/* Zeichenzustand des Spiels sichern/wiederherstellen: Leinwand 0x140EEE170 (+0x08..+0x60) und Renderer-Flags +0x1C40/+0x1C54.
+   Ohne das zeichnet das Menue danach mit unserer 640x480-Leinwand (riesiger Tipptext, fehlende Zaehler im Teddy). */
+typedef struct { uint8_t obj[0x58]; uint64_t f40; uint32_t f54; float w, h; int ok; } drawstate_t;
+static void draw_save(drawstate_t* d) {
+    char* obj = (char*)(g_base + 0x7EE170); char* r = *(char**)(g_base + 0xD837F0);
+    d->ok = r && readable(r + 0x1C40, 0x30);
+    memcpy(d->obj, obj + 8, sizeof d->obj); d->w = *(float*)(obj + 8); d->h = *(float*)(obj + 0xC);
+    if (d->ok) { d->f40 = *(uint64_t*)(r + 0x1C40); d->f54 = *(uint32_t*)(r + 0x1C54); }
+}
+static void draw_restore(const drawstate_t* d) {
+    char* obj = (char*)(g_base + 0x7EE170); char* r = *(char**)(g_base + 0xD837F0);
+    if (r && d->w > 1.0f && d->h > 1.0f) ((canvas_t)(**(uintptr_t**)obj))(obj, r, d->w, d->h);
+    memcpy(obj + 8, d->obj, sizeof d->obj);
+    if (d->ok && r) { *(uint64_t*)(r + 0x1C40) = d->f40; *(uint32_t*)(r + 0x1C54) = d->f54; *(uint8_t*)(r + 0x1C68) = 1; }
+}
 static volatile LONG g_txt_calls;
 static void cam_diag(void) {
     static ULONGLONG nx; static int cnt; ULONGLONG now = GetTickCount64();
@@ -1976,6 +2325,7 @@ static void cam_diag(void) {
 }
 static void* (*g_orig_hudnext)(void);
 static void hook_txtcb(void);
+static int text_cur(const char* s, float x, float y, float scale, uint32_t col, const char* where);
 /* Schriften des Spiels: 0x140F5EDF0 + i*8 (TTF, 14 Stueck: 0 AmericanTypewriter, 1 Chalkie, 2 CourierNew, 3 CourierNewBold,
    4 CourierBoldBig, 5 Times, 6 TimesBold, 7 TreeFrog, 8 FrontEnd, 9 Harting, 10 Coronet, 11 Ass, 12 SchematicBig, 13 SchematicLil) */
 
@@ -1994,7 +2344,7 @@ static void font_test(void) {
         if (!f) continue;
         ((canvas_t)(**(uintptr_t**)obj))(obj, font, 640.0f, 480.0f);
         ((void (*)(void*))(g_base + 0x1B3E50))(font);
-        ((void (*)(void))(g_base + 0x17BD40))();
+        ((void (*)(void*))(g_base + 0x17BD40))(font);
         ((void (*)(void*))(g_base + 0x1B3EE0))(font);
         char b[48]; snprintf(b, sizeof b, "%d  Shadow Man  %s", i, nm[i]);
         uint32_t col = 0xFFFFFFFFu;
@@ -2006,7 +2356,8 @@ static void font_test(void) {
 static void* hook_hudnext(void) { hook_txtcb(); if (g_font_test) font_test(); return g_orig_hudnext(); }   /* Aufruf 0x1402E6E26 direkt nach den Bildschirmmeldungen */
 static void hook_txtcb(void) {   /* Name ueber dem Kopf des Partners */
     InterlockedIncrement(&g_txt_calls);
-    if (!partner_visible()) return;
+    if (g_osd_until && GetTickCount64() < g_osd_until) text_cur(g_osd, 250.0f, 60.0f, 0.45f, 0xFFFFFFFFu, "Meldung");
+    if (!g_head_names || !partner_visible()) return;
     char* cam = ((char* (*)(void))(g_base + 0x2D4870))();
     if (!cam || !readable(cam, 0x700)) return;
     /* Kamera: Sichtmatrix Zeilen +0x6B0..+0x6E0 (Zeilenvektor * Matrix), Projektion +0x670 (x) / +0x684 (y), Blick entlang -z */
@@ -2024,38 +2375,49 @@ static void hook_txtcb(void) {   /* Name ueber dem Kopf des Partners */
     if (!font || !ctx || !*(void**)obj) return;
     char name[16]; EnterCriticalSection(&g_pose_cs); memcpy(name, g_remote.name, 16); LeaveCriticalSection(&g_pose_cs); name[15] = 0;
     if (!name[0]) strcpy(name, g_is_host ? "Gast" : "Host");
-    ((canvas_t)(**(uintptr_t**)obj))(obj, font, 640.0f, 480.0f);
-    ((void (*)(void*))(g_base + 0x1B3E50))(font);
-    ((void (*)(void))(g_base + 0x17BD40))();
-    ((void (*)(void*))(g_base + 0x1B3EE0))(font);
     float scale = 0.30f;
     if (w > 1500.0f) scale = 0.30f * 1500.0f / w; if (scale < 0.18f) scale = 0.18f;
     uint32_t col = 0xFFFFFFFFu;
-    ((txt_t)(g_base + 0x29D5E0))(ctx, NULL, name, 320.0f + nx * 320.0f * (sy / sx) * 0.75f, 240.0f - ny * 240.0f - 12.0f, scale, 1, 1.0f, 1.0f, &col, &col);
+    text_cur(name, 320.0f + nx * 320.0f * (sy / sx) * 0.75f, 240.0f - ny * 240.0f - 12.0f, scale, col, "Kopf");
 }
 /* ---- Teddy-Kartenauswahl: 20 Kacheln, Zeichenaufruf 0x14030ED92 -> 0x14030D4E0(i, x, y, &tex); Tabelle 0x140D92040 (0x18 je Kachel) ---- */
 typedef void (*tile_t)(int i, float x, float y, void* t);
 static tile_t g_orig_tile;
 static float g_tile_x[20], g_tile_y[20];
+static float g_tile_dx = 7.0f;   /* Namen rechts neben dem "!"-Symbol der Kachel */
+/* Text in die gerade aktive 2D-Flaeche des Spiels zeichnen, ohne Leinwand oder Zeichenzustand zu aendern.
+   Das Spiel sammelt 2D-Text und zeichnet ihn spaeter mit der dann aktiven Leinwand; jede eigene Umstellung
+   verzerrte deshalb den Text des Teddys (riesiger Tipptext, fehlende Zaehler). x/y/scale in 640x480-Einheiten. */
+static int text_cur(const char* s, float x, float y, float scale, uint32_t col, const char* where) {
+    char* obj = (char*)(g_base + 0x7EE170); void* ctx = name_font();
+    if (!ctx || !*(void**)obj || !readable(ctx, 0x40)) return 0;
+    /* Nicht waehrend/kurz nach dem Laden eines Levels zeichnen: Absturz im Renderer (0x14049CD56) 3 s nach Levelwechsel */
+    if (GetTickCount64() - g_player_since_g < 4000) return 0;
+    /* Gesammelter Text wird in Bildschirmpixeln gezeichnet: Breite 640*SX, Hoehe 480*SY (0x140D837FC / 0x140D837F8).
+       Unsere 640x480-Werte (4:3, mittig) daher: px = 320*SX + (x-320)*SY, py = y*SY. */
+    float SX = *(float*)(g_base + 0xD837FC), SY = *(float*)(g_base + 0xD837F8);
+    static int logged[2]; int li = where[0] == 'T';
+    if (!logged[li]) { logged[li] = 1; logf_("Textflaeche %s: Leinwand %.1f x %.1f, Skalierung %.3f/%.3f", where, *(float*)(obj + 8), *(float*)(obj + 0xC), SX, SY); }
+    if (!(SX > 0.1f && SX < 20.0f && SY > 0.1f && SY < 20.0f)) return 0;
+    ((txt_t)(g_base + 0x29D5E0))(ctx, NULL, s, 320.0f * SX + (x - 320.0f) * SY, y * SY, scale * SY, 1, 1.0f, 1.0f, &col, &col);
+    return 1;
+}
+static float g_teddy_r = 1.0f;
 static void text_at(const char* s, float x, float y, float scale, uint32_t col) {
-    void* obj = (void*)(g_base + 0x7EE170); void* font = *(void**)(g_base + 0xD837F0); void* ctx = name_font();
-    if (!font || !ctx || !*(void**)obj) return;
-    ((canvas_t)(**(uintptr_t**)obj))(obj, font, 640.0f, 480.0f);
-    ((void (*)(void*))(g_base + 0x1B3E50))(font);
-    ((void (*)(void))(g_base + 0x17BD40))();
-    ((void (*)(void*))(g_base + 0x1B3EE0))(font);
-    ((txt_t)(g_base + 0x29D5E0))(ctx, NULL, s, x, y, scale, 1, 1.0f, 1.0f, &col, &col);
+    /* Teddy: ist die aktive Flaeche die gestreckte Kachel-Flaeche (640 breit, horizontal um SX/SY gedehnt), x zurueckrechnen */
+    text_cur(s, x, y, scale, col, "Teddy");
 }
 static void hook_tile(int i, float x, float y, void* t) {
     g_orig_tile(i, x, y, t);
     if (i < 0 || i >= 20) return;
     g_tile_x[i] = x; g_tile_y[i] = y;
-    if (i != 19) return;
+    if (i != 19 || !g_teddy_names) return;
     /* Tabelle 0x140D92038 (0x18 je Kachel), +0xC = Levelnummer der Kachel. Kachel (x,y) = Mitte, 44x32,
        skaliert mit 0x140D837FC (x) / 0x140D837F8 (y); Text-Leinwand ist 640x480 mittig, daher x umrechnen. */
     float SX = *(float*)(g_base + 0xD837FC), SY = *(float*)(g_base + 0xD837F8);
     float r = (SX > 0.01f && SY > 0.01f) ? SX / SY : 1.0f;
     if (r < 0.5f || r > 4.0f) r = 1.0f;
+    g_teddy_r = r;
     static int logged; if (!logged) { logged = 1; logf_("Teddy-Karte: Skalierung %.3f/%.3f", SX, SY); }
     int partner = g_remote_time && GetTickCount64() - g_remote_time < 3000;
     char pname[16]; EnterCriticalSection(&g_pose_cs); memcpy(pname, g_remote.name, 16); uint32_t plev = g_remote.level_id; LeaveCriticalSection(&g_pose_cs); pname[15] = 0;
@@ -2063,10 +2425,58 @@ static void hook_tile(int i, float x, float y, void* t) {
     const char* me = g_myname[0] ? g_myname : (g_is_host ? "Host" : "Gast");
     for (int k = 0; k < 20; k++) {
         uint32_t lv = *(const uint32_t*)(g_base + 0xD92038 + k * 0x18 + 0xC);
-        float tx = 320.0f + (g_tile_x[k] - 20.0f - 320.0f) * r + 9.0f;
+        float tx = 320.0f + (g_tile_x[k] - 20.0f - 320.0f) * r + 9.0f + g_tile_dx;
         if (lv == g_local_level) text_at(me, tx, g_tile_y[k] - 15.0f, 0.22f, 0xFF40FF40u);
         if (partner && lv == plev) text_at(pname, tx, g_tile_y[k] + 3.0f, 0.22f, 0xFFFFC040u);
     }
+}
+/* ---- Diagnose Objektzustaende: SaveManager vt+0x38/+0x40/+0x50 (Abfrage), +0x58/+0x60 (Setzen).
+   Objekt: +0xD0 Speichertyp, +0x38 Position. Ziel: herausfinden, welche Objekte (Schalter, Coffin Gates) ihren Zustand wie halten. */
+typedef int (*sm_getobj_t)(char*, char*);
+typedef int (*sm_get_t)(char*, int, float*);
+typedef void (*sm_setobj_t)(char*, char*, int);
+typedef void (*sm_set_t)(char*, int, float*, int);
+static sm_getobj_t g_sm_getobj, g_sm_hasobj; static sm_get_t g_sm_get; static sm_setobj_t g_sm_setobj; static sm_set_t g_sm_set;
+static LONG g_sm_logn;
+static int sm_seen(int op, int type, const float* p) {
+    static uint32_t h[1024]; static int n;
+    uint32_t k = (uint32_t)op * 2654435761u ^ (uint32_t)type * 40503u ^ (uint32_t)(int)p[0] * 31u ^ (uint32_t)(int)p[1] * 131u ^ (uint32_t)(int)p[2] * 1031u;
+    for (int i = 0; i < n; i++) if (h[i] == k) return 1;
+    if (n < 1024) h[n++] = k; return 0;
+}
+static void sm_log(const char* op, int type, const float* p, int st, char* obj, void* ra) {
+    if (InterlockedIncrement(&g_sm_logn) > 600) return;
+    const char* cn = (obj && readable(obj, 8)) ? class_name(*(uintptr_t*)obj) : "-";
+    logf_("Objektzustand %s Typ %d Pos (%.0f %.0f %.0f) Zustand %d Klasse %s Aufrufer %llx Obj %p", op, type, p[0], p[1], p[2], st, cn,
+          (unsigned long long)((uintptr_t)ra - g_base + 0x140000000ull), obj);
+}
+static int hook_sm_getobj(char* m, char* o) {
+    int r = g_sm_getobj(m, o);
+    if (o && !sm_seen(1, *(int*)(o + 0xD0), (float*)(o + 0x38))) sm_log("Abfrage(Obj)", *(int*)(o + 0xD0), (float*)(o + 0x38), r, o, __builtin_return_address(0));
+    return r;
+}
+static int hook_sm_hasobj(char* m, char* o) {
+    int r = g_sm_hasobj(m, o);
+    if (o && !sm_seen(2, *(int*)(o + 0xD0), (float*)(o + 0x38))) sm_log("Vorhanden(Obj)", *(int*)(o + 0xD0), (float*)(o + 0x38), r, o, __builtin_return_address(0));
+    return r;
+}
+static int hook_sm_get(char* m, int type, float* p) {
+    int r = g_sm_get(m, type, p);
+    if (p && !sm_seen(3, type, p)) sm_log("Abfrage", type, p, r, NULL, __builtin_return_address(0));
+    return r;
+}
+static void hook_sm_setobj(char* m, char* o, int st) {
+    if (o && readable(o, 0x130)) {
+        int k = g_setobj_n < 16 ? g_setobj_n++ : (int)(GetTickCount64() % 16);
+        g_setobj[k].type = *(int*)(o + 0xD0); g_setobj[k].x = *(float*)(o + 0x38); g_setobj[k].y = *(float*)(o + 0x3C); g_setobj[k].z = *(float*)(o + 0x40);
+        g_setobj[k].obj = o; g_setobj[k].t = GetTickCount64();
+    }
+    if (o) sm_log("Setzen(Obj)", *(int*)(o + 0xD0), (float*)(o + 0x38), st, o, __builtin_return_address(0));
+    g_sm_setobj(m, o, st);
+}
+static void hook_sm_set(char* m, int type, float* p, int st) {
+    if (p) sm_log("Setzen", type, p, st, NULL, __builtin_return_address(0));
+    g_sm_set(m, type, p, st);
 }
 typedef void* (*fac_t)(void);
 static fac_t g_fac_cal, g_fac_calobj;
@@ -2084,6 +2494,13 @@ static void fac_log(const char* what) {
 static void* hook_fac_cal(void) { fac_log("Calabash-Projektil"); return g_fac_cal(); }
 static void* hook_fac_calobj(void) { fac_log("Calabash-Objekt"); return g_fac_calobj(); }
 static void install_obj_hooks(void) {
+    {   uintptr_t v = g_base + 0x706810; int n = 0;
+        if (*(uintptr_t*)(v + 0x38) == g_base + 0x33F7B0) { g_sm_get = (sm_get_t)vt_patch(v + 0x38, (void*)hook_sm_get); n++; }
+        if (*(uintptr_t*)(v + 0x40) == g_base + 0x33F7A0) { g_sm_getobj = (sm_getobj_t)vt_patch(v + 0x40, (void*)hook_sm_getobj); n++; }
+        if (*(uintptr_t*)(v + 0x50) == g_base + 0x33F760) { g_sm_hasobj = (sm_getobj_t)vt_patch(v + 0x50, (void*)hook_sm_hasobj); n++; }
+        if (*(uintptr_t*)(v + 0x58) == g_base + 0x33F670) { g_sm_set = (sm_set_t)vt_patch(v + 0x58, (void*)hook_sm_set); n++; }
+        if (*(uintptr_t*)(v + 0x60) == g_base + 0x33F580) { g_sm_setobj = (sm_setobj_t)vt_patch(v + 0x60, (void*)hook_sm_setobj); n++; }
+        logf_("Objektzustand-Diagnose: %d/5 Hooks", n); }
     if (*(uintptr_t*)(g_base + 0x6B5390 + AURA_TYPE * 0x20) == g_base + 0x3CA180) { g_orig_aura = (fxthink_t)vt_patch(g_base + 0x6B5390 + AURA_TYPE * 0x20, (void*)hook_aura_think); logf_("Aura-Hook aktiv."); }
     { int n = 0; uintptr_t sites[2] = { g_base + 0x47473A, g_base + 0x4748C6 };
       for (int i = 0; i < 2; i++) { uintptr_t a = sites[i];
@@ -2239,6 +2656,108 @@ static void trap_recv(const trap_pk_t* pk, int len) {   /* Netz-Thread, Gast */
     g_host_time = pk->htime; g_host_time_rx = now;
     { static LONG c; if (InterlockedIncrement(&c) % 400 == 1) logf_("Fallen vom Host empfangen: %d (bekannt %d, hier registriert %d)", pk->n, g_traprx_n, g_ntraps); }
 }
+/* ---- Schalter/Tueren live nachziehen ----
+   Viele Schaltobjekte haben eine Phase (+0x290, bei GenericDoor +0x2A4); Phase 0 = Start: liest den Speicherstand
+   (0x14033F7B0) und springt bei vorhandenem Eintrag direkt in den Endzustand. Kommt ein Eintrag vom Partner, wird das
+   passende geladene Objekt auf Phase 0 gesetzt und uebernimmt so den neuen Zustand. Nur fuer bekannte Klassen. */
+typedef struct { int32_t type, state, live; float x, y, z; ULONGLONG t; } livereq_t;
+static livereq_t g_live[32]; static int g_live_n;   /* nur Spiel-Thread */
+static void live_request(const save_ent_t* k, int liveval) {
+    if (k->lvl != level_key()) return;
+    if (g_live_n >= 32) memmove(g_live, g_live + 1, 31 * sizeof *g_live), g_live_n = 31;
+    livereq_t* r = &g_live[g_live_n++]; r->type = k->type; r->state = k->state; r->live = liveval; r->x = k->x; r->y = k->y; r->z = k->z; r->t = GetTickCount64();
+}
+static int live_phase_off(uintptr_t vt) {   /* 0 = nicht unterstuetzt */
+    static uintptr_t cvt[64]; static int coff[64], n;
+    for (int i = 0; i < n; i++) if (cvt[i] == vt) return coff[i];
+    const char* cn = class_name(vt); int off = 0;
+    static const char* ph290[] = { "kexShadowManAS2SwingHatch@@", "kexShadowManAS2SwingHatch2@@", "kexShadowManAS2Valve@@", "kexShadowManSwampLockedDoor@@",
+        "kexShadowManPadlockSwamp@@", "kexShadowManFlameDoorObject@@", "kexShadowManExplodeFlameDoor@@", "kexShadowManFloridaGarageDoor@@",
+        "kexShadowManGenericMoveObject@@", "kexShadowManGenericPadLockDoor@@", "kexShadowManPanel@@" };
+    for (size_t i = 0; i < sizeof ph290 / sizeof *ph290; i++) if (!strcmp(cn, ph290[i])) off = 0x290;
+    if (!strcmp(cn, "kexShadowManGenericDoor@@")) off = 0x2A4;
+    if (n < 64) { cvt[n] = vt; coff[n] = off; n++; }
+    return off;
+}
+static void live_check(char* obj) {
+    if (!g_live_n || !obj || !readable(obj, 0x2B0)) return;
+    int type = *(int*)(obj + 0xD0); float* pos = (float*)(obj + 0x38);
+    ULONGLONG now = GetTickCount64();
+    for (int i = 0; i < g_live_n; i++) {
+        livereq_t* r = &g_live[i];
+        if (now - r->t > 60000) { logf_("Live-Abgleich: kein passendes Objekt fuer Typ %d Pos (%.0f %.0f %.0f)", r->type, r->x, r->y, r->z); g_live[i--] = g_live[--g_live_n]; continue; }
+        if (r->type != type || fabsf(r->x - pos[0]) > 1.0f || fabsf(r->y - pos[1]) > 1.0f || fabsf(r->z - pos[2]) > 1.0f) continue;
+        uintptr_t vt = *(uintptr_t*)obj; int off = live_phase_off(vt);
+        if (off) { *(int*)(obj + off) = 0; logf_("Live-Abgleich: %s Typ %d Pos (%.0f %.0f %.0f) neu initialisiert", class_name(vt), type, pos[0], pos[1], pos[2]); }
+        else if (!strcmp(class_name(vt), "kexShadowManObject@@") || !strcmp(class_name(vt), "kexShadowManShootingRope@@")) {
+            /* Allgemeine Objekte: Zustand liegt in +0x120 (beim Start aus dem Speicherstand). 9999 = entfernt -> wie beim Laden ausblenden. */
+            int nv = r->live ? r->live - 1 : r->state;
+            if (r->state == 9999) {
+                *(uint32_t*)(obj + 0x290) = (*(uint32_t*)(obj + 0x290) & 0xeffeffefu) | 0x8000002u;
+                *(uint32_t*)(obj + 0x294) = (*(uint32_t*)(obj + 0x294) & ~0x80u) | 0x100u;
+                int old = *(int*)(obj + 0x120); if (r->live) *(int*)(obj + 0x120) = r->live - 1;
+                char* an9 = *(char**)(obj + 0x240);
+                if (an9 && readable(an9, 0x20)) *(int*)(an9 + 0x14) = 2;   /* Schalter: wie 0x1402EF023 (gedrueckt-Animation) */
+                logf_("Live-Abgleich: %s Typ %d Pos (%.0f %.0f %.0f) ausgeblendet, +0x120 %d -> %d", class_name(vt), type, pos[0], pos[1], pos[2], old, *(int*)(obj + 0x120));
+            } else {
+                int old = *(int*)(obj + 0x120); *(int*)(obj + 0x120) = nv;
+                char* an = *(char**)(obj + 0x240);
+                if (r->state == 0 && nv == 1 && an && readable(an, 0x20)) {   /* Coffin Gate: wie 0x1402D705B ff. (Animation "oeffnen") */
+                    logf_("Live-Abgleich: Coffin Gate Anim-Daten vorher %d/%d", *(int*)(an + 4), *(int*)(an + 0x14));
+                    *(int*)(an + 4) = 2; *(int*)(an + 0x14) = 2;
+                }
+                logf_("Live-Abgleich: %s Typ %d Pos (%.0f %.0f %.0f) Zustand +0x120 %d -> %d", class_name(vt), type, pos[0], pos[1], pos[2], old, nv);
+            }
+        }
+        else if (!strcmp(class_name(vt), "kexShadowManPlank@@")) {
+            if (r->state == 1002 && *(int*)(obj + 0x290) == 0) { *(int*)(obj + 0x290) = 1; logf_("Live-Abgleich: Planke beim Partner gebrochen, faellt hier auch"); }
+        }
+        else logf_("Live-Abgleich: Objekt %s Typ %d Pos (%.0f %.0f %.0f) Phase %d/%d - Klasse nicht unterstuetzt", class_name(vt), type, pos[0], pos[1], pos[2], *(int*)(obj + 0x290), *(int*)(obj + 0x2A4));
+        g_live[i--] = g_live[--g_live_n];
+    }
+}
+/* ---- Planken (kexShadowManPlank, vtable 0x140722728): Tick 0x140441A20. +0x290 = 0 ruhend (Ruhelage +0x294..+0x29C),
+   > 0 faellt (zaehlt hoch, nach Aufprall/300 Ticks SetState(obj, 1002)). Beim Partner losgetretene Planke: hier +0x290 = 1. ---- */
+#define RVA_PLANK_VT 0x722728
+typedef struct { char* o; float x, y, z; int ph; } plank_t;
+static plank_t g_planks[64]; static int g_nplanks; static LONG g_planks_ep = -1;
+typedef struct { float x, y, z; ULONGLONG t; } plankreq_t;
+static plankreq_t g_plankreq[16]; static volatile int g_plankreq_n; static SRWLOCK g_plank_lock = SRWLOCK_INIT;
+static void plank_recv(const coop_ev_t* e) {   /* Netz-Thread */
+    AcquireSRWLockExclusive(&g_plank_lock);
+    if (g_plankreq_n < 16) { plankreq_t* r = &g_plankreq[g_plankreq_n++]; r->x = e->sx; r->y = e->sy; r->z = e->sz; r->t = GetTickCount64(); }
+    ReleaseSRWLockExclusive(&g_plank_lock);
+}
+static void plank_check(char* obj) {   /* Spiel-Thread, je Objektknoten */
+    if (*(uintptr_t*)obj != g_base + RVA_PLANK_VT || !readable(obj, 0x2A0)) return;
+    if (g_planks_ep != g_level_epoch) { g_planks_ep = g_level_epoch; g_nplanks = 0; }
+    int ph = *(int*)(obj + 0x290); float* rp = (float*)(obj + 0x294);
+    int i; for (i = 0; i < g_nplanks; i++) if (g_planks[i].o == obj) break;
+    if (i == g_nplanks) {
+        if (g_nplanks >= 64) return;
+        g_planks[i].o = obj; g_planks[i].ph = ph; g_nplanks++;
+        logf_("Planke erkannt: Pos (%.0f %.0f %.0f) Phase %d", rp[0], rp[1], rp[2], ph);
+    }
+    plank_t* pl = &g_planks[i];
+    if (g_plankreq_n) {
+        AcquireSRWLockExclusive(&g_plank_lock);
+        ULONGLONG now = GetTickCount64();
+        for (int k = 0; k < g_plankreq_n; k++) {
+            plankreq_t* r = &g_plankreq[k];
+            if (now - r->t > 30000) { g_plankreq[k--] = g_plankreq[--g_plankreq_n]; continue; }
+            if (fabsf(r->x - rp[0]) > 5.0f || fabsf(r->y - rp[1]) > 5.0f || fabsf(r->z - rp[2]) > 5.0f) continue;
+            if (*(int*)(obj + 0x290) == 0) { *(int*)(obj + 0x290) = 1; ph = 1; logf_("Planke vom Partner losgetreten, faellt hier auch: Pos (%.0f %.0f %.0f)", rp[0], rp[1], rp[2]); }
+            g_plankreq[k--] = g_plankreq[--g_plankreq_n];
+        }
+        ReleaseSRWLockExclusive(&g_plank_lock);
+        pl->ph = ph;
+    }
+    if (pl->ph == 0 && ph > 0 && g_have_peer) {
+        coop_ev_t e = {0}; e.kind = 14; e.level = g_local_level; e.sx = rp[0]; e.sy = rp[1]; e.sz = rp[2]; ev_push_raw(&e);
+        logf_("Planke losgetreten, an Partner gesendet: Pos (%.0f %.0f %.0f)", rp[0], rp[1], rp[2]);
+    }
+    pl->ph = ph;
+}
 static void hook_nodeproc(char* node) {
     if (g_dlog) {   /* Diagnose: welche Objektklassen bewegen sich in der Naehe des Spielers */
         static uintptr_t seen_vt[128]; static int nseen; static struct { char* o; float f[7]; } last[256]; static int nl;
@@ -2258,6 +2777,8 @@ static void hook_nodeproc(char* node) {
             }
         }
     }
+    if (g_live_n && *(int*)(node + 0x24) != 0x10) live_check(*(char**)(node + 0x30));
+    if (*(int*)(node + 0x24) != 0x10) { char* po = *(char**)(node + 0x30); if (po) plank_check(po); }
     if (g_expl_ok && *(int*)(node + 0x24) != 0x10 && expl_check(node)) return;
     if (g_noderm_n > 0 && *(int*)(node + 0x24) != 0x10) {
         char* obj = *(char**)(node + 0x30);
@@ -2366,16 +2887,136 @@ static void hook_dscol(char* mgr, char* h) {
     }
     g_orig_dscol(mgr, h);
 }
+/* ---- Gegenstaende (Inventar) und Kampagnen-Flags ----
+   Inventar (0x140310A60()): +0x08 30 Plaetze int32 (ungleich 0 = vorhanden, Definitionen 0x140C9AF00, 0x20 je Eintrag),
+   Stapelzaehler int16 +0x80 (Id 0x14), +0x82 (Id 0x17), +0x84 (Id 1).
+   Kampagnen-Flags (CF_..., Namen 0x140CA2A90): Bitfeld im SaveManager 0x140F9C680 +0x140A8, Groesse +0x140B4 Byte;
+   vt+0x08 Setzen, vt+0x10 Loeschen, vt+0x18 Abfragen. Steuern Tueren, Schalter, Cutscenes, Teddy-Ziele (CF_TED_...) usw.
+   Abgleich wie beim Fortschritt: Schattenkopie, Aenderungen als Ereignis (kind 9 Inventar, kind 10 Flag). */
+#define INV_SLOTS 30
+#define FLAG_MAXB 128
+static int32_t g_inv_sh[INV_SLOTS]; static int16_t g_inv_cnt_sh[3]; static int g_inv_sh_ok;
+static uint8_t g_flag_sh[FLAG_MAXB]; static int g_flag_sh_n = -1;
+static uint8_t g_flag_skip[FLAG_MAXB];   /* Flags, die nicht abgeglichen werden (Hilfs-/Steuerflags) */
+static int g_flag_skip_init;
+static char* inv_get(void) {
+    char* inv = ((char* (*)(void))(g_base + RVA_INV_GET))();
+    return (inv && readable(inv, 0x90) && *(void**)inv) ? inv : NULL;
+}
+static char* flag_mgr(int* nbytes) {
+    char* mgr = (char*)(g_base + RVA_SAVEMGR);
+    if (*(uintptr_t*)mgr != g_base + 0x706810u) return NULL;
+    int n = *(int*)(mgr + 0x140B4); uint8_t* bits = *(uint8_t**)(mgr + 0x140A8);
+    if (n <= 0 || n > FLAG_MAXB || !bits || !readable(bits, n)) return NULL;
+    *nbytes = n; return mgr;
+}
+static const char* flag_name(int idx) {
+    const char* const* t = (const char* const*)(g_base + 0xCA2A90);
+    if (idx < 0 || idx >= FLAG_MAXB * 8) return "?";
+    const char* nm = t[idx];
+    return (nm && (uintptr_t)nm - g_base < 0x1100000 && nm[0] == 'C' && nm[1] == 'F') ? nm : "?";
+}
+static void flag_skip_init(void) {
+    if (g_flag_skip_init) return; g_flag_skip_init = 1;
+    static const char* pre[] = { "CF_CUSTOM", "CF_OVERRIDE", "CF_CUT_", "CF_THE_HORROR", "CF_BOAT_LOOP", "CF_INTRO_SCENE", "CF_HM_" };
+    for (int i = 0; i < FLAG_MAXB * 8; i++) {
+        const char* nm = flag_name(i);
+        for (size_t k = 0; k < sizeof pre / sizeof *pre; k++) if (!strncmp(nm, pre[k], strlen(pre[k]))) { g_flag_skip[i >> 3] |= (uint8_t)(1 << (i & 7)); break; }
+    }
+}
+static void inv_apply(int a, int b) {   /* Spiel-Thread */
+    char* inv = inv_get(); if (!inv) return;
+    if (a >= 0 && a < INV_SLOTS) {
+        int32_t* sl = (int32_t*)(inv + 8);
+        if ((sl[a] != 0) == (b != 0)) return;
+        sl[a] = b; if (g_inv_sh_ok) g_inv_sh[a] = b;
+        logf_("Gegenstand vom Partner: Platz %d %s", a, b ? "erhalten" : "verbraucht");
+    } else if (a >= 100 && a < 103) {
+        int16_t* c = (int16_t*)(inv + 0x80) + (a - 100);
+        int v = *c + b; if (v < 0) v = 0; if (v > 999) v = 999;
+        *c = (int16_t)v; if (g_inv_sh_ok) g_inv_cnt_sh[a - 100] = (int16_t)v;
+        logf_("Gegenstand vom Partner: Zaehler %d %+d (jetzt %d)", a - 100, b, v);
+    }
+}
+static void flag_apply(int idx, int on) {   /* Spiel-Thread */
+    int nb; char* mgr = flag_mgr(&nb); if (!mgr || idx < 0 || idx >= nb * 8) return;
+    uint8_t* bits = *(uint8_t**)(mgr + 0x140A8);
+    int cur = (bits[idx >> 3] >> (idx & 7)) & 1;
+    if (cur == (on != 0)) return;
+    void** vt = *(void***)mgr;
+    ((void (*)(char*, int))vt[on ? 1 : 2])(mgr, idx);
+    if (g_flag_sh_n > 0 && idx < g_flag_sh_n * 8) { if (on) g_flag_sh[idx >> 3] |= (uint8_t)(1 << (idx & 7)); else g_flag_sh[idx >> 3] &= (uint8_t)~(1 << (idx & 7)); }
+    logf_("Flag vom Partner: %s (%d) %s", flag_name(idx), idx, on ? "gesetzt" : "geloescht");
+    if (idx >= 0x43 && idx <= 0x46) {   /* CF_GOTTOUCHGAD/WALKGAD/SWIMGAD/POIGNE: Gad-Kraefte des Spielers neu berechnen (0x140459C00) */
+        char* me = *(char* volatile*)(g_base + RVA_PLAYER_GLOBAL);
+        if (me) { ((void (*)(char*))(g_base + 0x459C00))(me); logf_("Gad-Kraefte neu berechnet"); }
+    }
+}
+/* Geheimnisse (Secrets): Bitfeld 0x140F9C1E8, bitweise ODER mit dem Partner */
+#define RVA_SECRETS 0xF9C1E8
+static uint32_t g_sec_sh; static int g_sec_ok;
+static void sec_apply(uint32_t bits) {
+    uint32_t* p = (uint32_t*)(g_base + RVA_SECRETS); uint32_t add = bits & ~*p;
+    if (!add) return;
+    *p |= add; g_sec_sh |= add;
+    int n = 0; for (uint32_t b = add; b; b &= b - 1) n++;
+    logf_("%d Geheimnis(se) vom Partner (Bits %08x, jetzt %08x)", n, add, *p);
+}
+static void prog_sync_tick(void) {   /* Spiel-Thread, alle 200 ms */
+    char* me = *(char* volatile*)(g_base + RVA_PLAYER_GLOBAL);
+    int stable = me && !in_main_menu(me) && GetTickCount64() - g_player_since_g > 3000 && g_have_peer;
+    flag_skip_init();
+    /* Geheimnisse */
+    {
+        uint32_t cur = *(uint32_t*)(g_base + RVA_SECRETS);
+        if (g_sec_ok && stable && (cur & ~g_sec_sh)) {
+            coop_ev_t e = {0}; e.kind = 12; e.level = g_local_level; e.vt = cur & ~g_sec_sh; ev_push_raw(&e);
+            logf_("Geheimnis gefunden, an Partner gesendet (Bits %08x)", cur & ~g_sec_sh);
+        }
+        g_sec_sh = cur; g_sec_ok = me && !in_main_menu(me);
+    }
+    /* Inventar */
+    char* inv = inv_get();
+    if (inv) {
+        int32_t* sl = (int32_t*)(inv + 8); int16_t* cn = (int16_t*)(inv + 0x80);
+        int changes = 0;
+        if (g_inv_sh_ok) { for (int i = 0; i < INV_SLOTS; i++) if ((sl[i] != 0) != (g_inv_sh[i] != 0)) changes++; for (int i = 0; i < 3; i++) if (cn[i] != g_inv_cnt_sh[i]) changes++; }
+        if (g_inv_sh_ok && stable && changes > 0 && changes <= 3) {
+            for (int i = 0; i < INV_SLOTS; i++) if ((sl[i] != 0) != (g_inv_sh[i] != 0)) {
+                coop_ev_t e = {0}; e.kind = 9; e.level = g_local_level; e.vt = (uint32_t)i; e.hit[0] = sl[i]; ev_push_raw(&e);
+                logf_("Gegenstand an Partner gesendet: Platz %d %s", i, sl[i] ? "erhalten" : "verbraucht");
+            }
+            for (int i = 0; i < 3; i++) if (cn[i] != g_inv_cnt_sh[i]) {
+                coop_ev_t e = {0}; e.kind = 9; e.level = g_local_level; e.vt = (uint32_t)(100 + i); e.hit[0] = cn[i] - g_inv_cnt_sh[i]; ev_push_raw(&e);
+                logf_("Gegenstand an Partner gesendet: Zaehler %d %+d", i, cn[i] - g_inv_cnt_sh[i]);
+            }
+        }
+        memcpy(g_inv_sh, sl, sizeof g_inv_sh); memcpy(g_inv_cnt_sh, cn, sizeof g_inv_cnt_sh); g_inv_sh_ok = 1;
+    }
+    /* Kampagnen-Flags */
+    int nb; char* mgr = flag_mgr(&nb);
+    if (mgr) {
+        uint8_t* bits = *(uint8_t**)(mgr + 0x140A8);
+        int changes = 0;
+        if (g_flag_sh_n == nb) for (int i = 0; i < nb; i++) changes += __builtin_popcount((bits[i] ^ g_flag_sh[i]) & ~g_flag_skip[i]);
+        if (g_flag_sh_n == nb && stable && changes > 0 && changes <= 8) {
+            for (int i = 0; i < nb * 8; i++) {
+                int b = (bits[i >> 3] >> (i & 7)) & 1, o = (g_flag_sh[i >> 3] >> (i & 7)) & 1;
+                if (b == o || ((g_flag_skip[i >> 3] >> (i & 7)) & 1)) continue;
+                coop_ev_t e = {0}; e.kind = 10; e.level = g_local_level; e.vt = (uint32_t)i; e.hit[0] = b; ev_push_raw(&e);
+                logf_("Flag an Partner gesendet: %s (%d) %s", flag_name(i), i, b ? "gesetzt" : "geloescht");
+            }
+        } else if (changes > 8 && g_flag_sh_n == nb) logf_("Flags neu eingelesen (%d Aenderungen, Laden/Levelwechsel), nichts gesendet.", changes);
+        memcpy(g_flag_sh, bits, nb); g_flag_sh_n = nb;
+    }
+}
 static void rq_recv(const coop_ev_t* e) {   /* Netz-Thread */
     AcquireSRWLockExclusive(&g_rq_lock);
     if (g_rq_n < 64) { rq_t* r = &g_rq[g_rq_n++]; r->kind = (int)e->kind; r->a = (int)e->vt; r->b = e->hit[0]; r->lvl = (int)e->level; }
     ReleaseSRWLockExclusive(&g_rq_lock);
 }
-static void ds_apply(int idx, int lvl) {   /* Spiel-Thread: Soul idx gilt als eingesammelt (ohne Einsammel-Animation) */
-    char* mgr = ((char* (*)(void))(g_base + RVA_DS_MGR))();
-    if (!mgr || idx < 0 || (uint64_t)idx >= *(uint64_t*)(mgr + 0x20)) { logf_("Dark Soul %d vom Partner: ungueltig", idx); return; }
-    unsigned char* bits = *(unsigned char**)(mgr + 0x18);
-    if (bits[idx]) { logf_("Dark Soul %d vom Partner: hier schon eingesammelt", idx); return; }
+static struct { int idx; ULONGLONG t; } g_dspend[8]; static int g_dspend_n;
+static char* ds_take(int idx) {   /* Griff der sichtbaren Soul idx aus der Tabelle nehmen */
     char* t = (char*)(g_base + RVA_DS_TABLE); char* h = NULL;
     for (int i = 0; i < 20; i++) if (*(int*)(t + i * 16 + 8) == idx) {
         h = *(char**)(t + i * 16);
@@ -2383,6 +3024,24 @@ static void ds_apply(int idx, int lvl) {   /* Spiel-Thread: Soul idx gilt als ei
         if (h) { *(char**)(t + i * 16) = NULL; LONG o = InterlockedExchangeAdd((LONG*)(h + 0x48), -1); if (o < 1) InterlockedExchange((LONG*)(h + 0x48), 0); }
         break;
     }
+    return h;
+}
+static void ds_pend_tick(void) {
+    ULONGLONG now = GetTickCount64();
+    for (int i = 0; i < g_dspend_n; ) {
+        char* h = ds_take(g_dspend[i].idx);
+        if (h && g_dskill_n < 20) { g_dskill[g_dskill_n++] = h; logf_("Dark Soul %d vom Partner: jetzt hier aufgetaucht, wird ausgeblendet", g_dspend[i].idx); }
+        if (h || now - g_dspend[i].t > 20000) { g_dspend[i] = g_dspend[--g_dspend_n]; continue; }
+        i++;
+    }
+}
+static void ds_apply(int idx, int lvl) {   /* Spiel-Thread: Soul idx gilt als eingesammelt (ohne Einsammel-Animation) */
+    char* mgr = ((char* (*)(void))(g_base + RVA_DS_MGR))();
+    if (!mgr || idx < 0 || (uint64_t)idx >= *(uint64_t*)(mgr + 0x20)) { logf_("Dark Soul %d vom Partner: ungueltig", idx); return; }
+    unsigned char* bits = *(unsigned char**)(mgr + 0x18);
+    if (bits[idx]) { logf_("Dark Soul %d vom Partner: hier schon eingesammelt", idx); return; }
+    char* h = ds_take(idx);
+    if (!h && g_dspend_n < 8) { g_dspend[g_dspend_n].idx = idx; g_dspend[g_dspend_n].t = GetTickCount64(); g_dspend_n++; }   /* Soul existiert hier evtl. noch nicht (z. B. Govi gerade erst zerstoert) */
     bits[idx] = 1;
     if (lvl >= 0 && lvl < 38) { int li = lvl >= 0x13 ? lvl - 0x13 : lvl; ((unsigned char*)(g_base + RVA_DS_LVLCNT))[li * 2 + 1]++; }
     int n = ++*(int*)(mgr + 8);
@@ -2395,6 +3054,7 @@ static void ds_apply(int idx, int lvl) {   /* Spiel-Thread: Soul idx gilt als ei
     logf_("Dark Soul %d vom Partner gutgeschrieben (jetzt %d, Stufe %d)%s", idx, n, L, h ? ", wird hier ausgeblendet" : "");
 }
 static void rq_tick(void) {   /* Spiel-Thread */
+    if (g_dspend_n) ds_pend_tick();
     if (!g_rq_n) return;
     rq_t q[64]; int n;
     AcquireSRWLockExclusive(&g_rq_lock); n = g_rq_n; memcpy(q, g_rq, n * sizeof *q); g_rq_n = 0; ReleaseSRWLockExclusive(&g_rq_lock);
@@ -2408,6 +3068,10 @@ static void rq_tick(void) {   /* Spiel-Thread */
             }
             logf_("Gutschrift vom Partner: Art %d Menge %d%s", q[i].a, q[i].b, inv_ok ? " (+Inventar)" : "");
         } else if (q[i].kind == 4) ds_apply(q[i].b, q[i].lvl);
+        else if (q[i].kind == 9) inv_apply(q[i].a, q[i].b);
+        else if (q[i].kind == 10) flag_apply(q[i].a, q[i].b);
+        else if (q[i].kind == 12) sec_apply((uint32_t)q[i].a);
+        else if (q[i].kind == 13) hp_set(q[i].a, 0);
     }
 }
 static void hook_dsproc(char* node) {
@@ -2430,6 +3094,149 @@ static void hook_dsproc(char* node) {
         }
     }
     g_dsproc_tramp(node);
+}
+/* ---- Ereignis-Sync (Schalter, Coffin Gates, Tueren ...) ----
+   Das Spiel steuert Schalter/Tore ueber Ereignis-Kontexte (Skript-Events). Zustand ctx+0xA0, Kennung ctx+0x8C/+0x90/+0x88,
+   ctx+0xC Bit 4 = wird im Spielstand gemerkt (Tabelle SaveManager+0xC098). SetEventState = 0x1402F3AC0.
+   Alle Kontexte haengen in zwei Listen: Welt(0x140F5ED78)+0x1D0/+0x1D8 -> +8 Liste (Knoten +8 naechster, +0x30 Objekt). */
+#define RVA_SETEV 0x2F3AC0
+#define RVA_WORLD 0xF5ED78
+#define RVA_EVTYPE_ID 0xC93518
+#define RVA_SAVEMGR_GET 0x347560
+typedef void (*setev_t)(char*, int);
+static setev_t g_setev_tramp; static __thread int t_ev_remote;
+static coop_ev_t g_evq[64]; static volatile int g_evq_n; static SRWLOCK g_evq_lock = SRWLOCK_INIT;
+static int ev_is_ctx(char* o) {
+    if (!readable(o, 0xA8)) return 0;
+    void** vt = *(void***)o;
+    if (!readable(vt, 8) || !vt[0]) return 0;
+    char* t = ((char* (*)(char*))vt[0])(o);
+    int id = *(int*)(g_base + RVA_EVTYPE_ID);
+    for (int i = 0; t && i < 16; i++) { if (!readable(t, 0x28)) return 0; if (*(int*)(t + 8) == id) return 1; t = *(char**)(t + 0x20); }
+    return 0;
+}
+static char* ev_find(int a, int b, int c, int* walked) {
+    char* w = *(char**)(g_base + RVA_WORLD); *walked = 0;
+    if (!w || !readable(w + 0x1D0, 16)) return NULL;
+    for (int li = 0; li < 2; li++) {
+        char* m = *(char**)(w + 0x1D0 + li * 8);
+        if (!m || !readable(m, 0x10)) continue;
+        char* n = *(char**)(m + 8);
+        for (int g = 0; n && g < 20000; g++) {
+            if (!readable(n, 0x38)) break;
+            char* o = *(char**)(n + 0x30);
+            if (o && ev_is_ctx(o)) {
+                (*walked)++;
+                if (*(int*)(o + 0x8C) == a && *(int*)(o + 0x90) == b && *(int*)(o + 0x88) == c) return o;
+            }
+            n = *(char**)(n + 8);
+        }
+    }
+    return NULL;
+}
+static const char* ev_objname(char* ctx) {
+    char* nd = *(char**)(ctx + 0x10);
+    if (!nd || !readable(nd, 0x38)) return "-";
+    char* o = *(char**)(nd + 0x30);
+    if (!o || !readable(o, 8)) return "-";
+    return class_name(*(uintptr_t*)o);
+}
+typedef struct { char* ctx; int ids[3]; int pers, st; ULONGLONG t; } evpend_t;
+static evpend_t g_evpend[32]; static int g_evpend_n;
+static void ev_send(const int* ids, int st, int old, int fl) {
+    coop_ev_t e = {0}; e.kind = 11; e.level = g_local_level; e.vt = (uint32_t)st;
+    memcpy(e.hit, ids, 12); memcpy(&e.sx, &old, 4); memcpy(&e.sy, &fl, 4);
+    ev_push_raw(&e);
+}
+static void hook_setev(char* ctx, int st) {
+    int old = *(int*)(ctx + 0xA0);
+    uintptr_t ra = (uintptr_t)__builtin_return_address(0) - g_base + 0x140000000ull;
+    g_setev_tramp(ctx, st);
+    if (old == st || t_ev_remote) return;
+    int ids[3] = { *(int*)(ctx + 0x8C), *(int*)(ctx + 0x90), *(int*)(ctx + 0x88) };
+    int pers = (*(int*)(ctx + 0xC) >> 4) & 1;
+    int load = ra == 0x1402F2B11ull || ra == 0x1402F2D1Aull;   /* Wiederherstellen beim Laden des Levels */
+    char* me = *(char* volatile*)(g_base + RVA_PLAYER_GLOBAL);
+    int stable = me && !in_main_menu(me) && GetTickCount64() - g_player_since_g > 2000;
+    /* Wie die andere Mod: nur das Ausloesen (0 -> x durch einen Trigger, Aufrufer 0x1402F12F4) wird beim Partner nachgespielt,
+       den Rest erledigt dort die eigene Spiellogik. Das Ausloesen wird kurz zurueckgehalten, bis klar ist, welche Logik es abarbeitet:
+       Kamerafahrt (0x1402EF450..) -> nicht senden; Coffin Gate mit Spieler-Ausrichtung (0x1402D6BE4) -> beim Partner direkt Zustand 5 (Tor auf).
+       Gespeicherte Ereignisse schicken zusaetzlich ihren Endzustand (nur fuer den Spielstand). */
+    int act = old == 0 && st != 0 && ra == 0x1402F12F4ull;
+    int ok = !load && stable && g_have_peer;
+    static LONG n;
+    if (InterlockedIncrement(&n) < 500)
+        logf_("Ereignis %d/%d/%d: %d -> %d, Objekt %s, Aufrufer %llx%s%s", ids[0], ids[1], ids[2], old, st, ev_objname(ctx),
+              (unsigned long long)ra, pers ? ", gespeichert" : "", load ? " (Laden)" : "");
+    if (!ok) return;
+    if (act) {
+        if (g_evpend_n < 32) { evpend_t* p = &g_evpend[g_evpend_n++]; p->ctx = ctx; memcpy(p->ids, ids, 12); p->pers = pers; p->st = st; p->t = GetTickCount64(); }
+        else ev_send(ids, st, 0, pers | 2);
+        return;
+    }
+    for (int i = 0; i < g_evpend_n; i++) if (g_evpend[i].ctx == ctx && !memcmp(g_evpend[i].ids, ids, 12)) {
+        g_evpend[i] = g_evpend[--g_evpend_n];
+        if (ra >= 0x1402EF450ull && ra < 0x1402EF700ull) logf_("Ereignis %d/%d/%d ist eine Kamerafahrt, nicht an Partner gesendet", ids[0], ids[1], ids[2]);
+        else if (ra == 0x1402D6BE4ull) { ev_send(ids, st, 1, pers | 4); logf_("Ereignis %d/%d/%d (Coffin Gate) an Partner: direkt Zustand %d", ids[0], ids[1], ids[2], st); }
+        else { ev_send(ids, 1, 0, pers | 2); logf_("Ereignis %d/%d/%d ausgeloest, an Partner gesendet", ids[0], ids[1], ids[2]); }
+        break;
+    }
+    if (pers) ev_send(ids, st, old, pers);
+}
+static void evpend_flush(void) {   /* Spiel-Thread: zurueckgehaltene Ausloeser ohne Folgeschritt nach 0,5 s senden */
+    ULONGLONG now = GetTickCount64();
+    for (int i = 0; i < g_evpend_n; ) {
+        if (now - g_evpend[i].t > 500) {
+            ev_send(g_evpend[i].ids, 1, 0, g_evpend[i].pers | 2);
+            logf_("Ereignis %d/%d/%d ausgeloest, an Partner gesendet", g_evpend[i].ids[0], g_evpend[i].ids[1], g_evpend[i].ids[2]);
+            g_evpend[i] = g_evpend[--g_evpend_n]; continue;
+        }
+        i++;
+    }
+}
+static void evq_recv(const coop_ev_t* e) {   /* Netz-Thread */
+    AcquireSRWLockExclusive(&g_evq_lock);
+    if (g_evq_n < 64) g_evq[g_evq_n++] = *e;
+    ReleaseSRWLockExclusive(&g_evq_lock);
+}
+static void evq_tick(void) {   /* Spiel-Thread */
+    if (g_evpend_n) evpend_flush();
+    if (!g_evq_n || !g_setev_tramp) return;
+    char* me = *(char* volatile*)(g_base + RVA_PLAYER_GLOBAL);
+    if (!me || in_main_menu(me) || GetTickCount64() - g_player_since_g < 1500) return;   /* erst wenn das Level steht */
+    coop_ev_t q[64]; int n;
+    AcquireSRWLockExclusive(&g_evq_lock); n = g_evq_n; memcpy(q, g_evq, n * sizeof *q); g_evq_n = 0; ReleaseSRWLockExclusive(&g_evq_lock);
+    for (int i = 0; i < n; i++) {
+        int st = (int)q[i].vt, old, fl, walked; memcpy(&old, &q[i].sx, 4); memcpy(&fl, &q[i].sy, 4);
+        int pers = fl & 1, act = (fl >> 1) & 1, direct = (fl >> 2) & 1;
+        char* ctx = ev_find(q[i].hit[0], q[i].hit[1], q[i].hit[2], &walked);
+        if (ctx) {
+            int cur = *(int*)(ctx + 0xA0);
+            if (direct) {
+                if (cur != 0 && cur != 1) { logf_("Coffin Gate %d/%d/%d vom Partner: hier schon %d", q[i].hit[0], q[i].hit[1], q[i].hit[2], cur); continue; }
+                t_ev_remote = 1; g_setev_tramp(ctx, st); t_ev_remote = 0;
+                logf_("Coffin Gate %d/%d/%d vom Partner: direkt auf %d gesetzt (ohne Kamera/Ausrichtung)", q[i].hit[0], q[i].hit[1], q[i].hit[2], st);
+                continue;
+            }
+            if (!act) continue;   /* Endzustand nur fuer den Spielstand; hier laeuft die eigene Logik */
+            if (cur != 0) { logf_("Ereignis %d/%d/%d vom Partner ausgeloest: hier schon aktiv (%d)", q[i].hit[0], q[i].hit[1], q[i].hit[2], cur); continue; }
+            t_ev_remote = 1; g_setev_tramp(ctx, 1); t_ev_remote = 0;
+            logf_("Ereignis %d/%d/%d vom Partner ausgeloest, hier gestartet, Objekt %s", q[i].hit[0], q[i].hit[1], q[i].hit[2], ev_objname(ctx));
+        } else if (pers && !act && !direct) {
+            char* mgr = ((char* (*)(void))(g_base + RVA_SAVEMGR_GET))();
+            if (mgr && *(void**)mgr) {
+                char fake[0xB0]; memset(fake, 0, sizeof fake);
+                *(int*)(fake + 0x8C) = q[i].hit[0]; *(int*)(fake + 0x90) = q[i].hit[1]; *(int*)(fake + 0x88) = q[i].hit[2];
+                ((void (*)(char*, char*, int))(*(void***)mgr)[0x188 / 8])(mgr, fake, st);
+                logf_("Ereignis %d/%d/%d vom Partner (-> %d): nicht in diesem Level (%d durchsucht), im Spielstand vermerkt", q[i].hit[0], q[i].hit[1], q[i].hit[2], st, walked);
+            }
+        }
+    }
+}
+static void install_ev_hook(void) {
+    static const unsigned char p[15] = { 0x48,0x89,0x5C,0x24,0x08, 0x57, 0x48,0x83,0xEC,0x20, 0x8B,0xFA, 0x48,0x8B,0xD9 };
+    g_setev_tramp = (setev_t)inline_hook(g_base + RVA_SETEV, p, 15, (void*)hook_setev);
+    logf_("Ereignis-Sync %s", g_setev_tramp ? "aktiv" : "NICHT aktiv (Code passt nicht)");
 }
 static void install_res_hooks(void) {
     static const unsigned char pa[15] = { 0x48,0x89,0x5c,0x24,0x08, 0x48,0x89,0x74,0x24,0x10, 0x57, 0x48,0x83,0xec,0x20 };
@@ -2577,9 +3384,11 @@ static void game_tick_inner(void) {
     if (me != g_tick_player || seen_epoch != g_level_epoch) { g_tick_player = me; g_player_since = now; seen_epoch = g_level_epoch; }
     g_player_since_g = (me && !in_main_menu(me)) ? g_player_since : now;
     update_ghost();
-    { static ULONGLONG ts; if (now - ts > 200) { ts = now; save_sync_tick(); } }
+    { static ULONGLONG ts; if (now - ts > 200) { ts = now; save_sync_tick(); prog_sync_tick(); } }
     rq_tick();
+    evq_tick();
     gq_tick();
+    tp_tick(now);
     {   /* Fernsteuerung fuer Tests: Konsolenbefehle aus coopmod_cmd.txt ausfuehren (alle 0,5 s), Datei danach loeschen */
         static ULONGLONG tc;
         if (now - tc > 500) {
@@ -2893,6 +3702,7 @@ static void install(void) {
             }
             if (g_orig_nodekill) g_nodeproc_ok = install_nodeproc_hook();
             install_res_hooks();
+            install_ev_hook();
             install_orb_hook();
             install_phit_hook();
             install_obj_hooks();

@@ -11,10 +11,18 @@ A second, fully animated player joins your game over the internet, and the world
 - Second playable character with animations, weapons and a name tag above the head.
 - Enemies, hits and deaths are synchronised between both players.
 - Pickups, souls, Govis, progress and unlocked areas are shared.
+- Items, Teddy warp locations and campaign flags are shared as soon as one player gets them.
+- Switches, coffin gates, ropes and other scripted events are synchronised. The partner's game runs the event itself,
+  without moving the partner's camera or character.
+- Enemies killed by one player stay dead for the other, even if the other player arrives later or comes from another level.
 - Traps and shooting statues run on the host and are mirrored to the guest.
 - All weapons show on the partner, including the Violator with spinning blades, the Enseigne aura,
   the Shadowgun charge effect and charged shots, and the Calabash.
 - The Teddy level-select map shows each player's name on the tile of their current area.
+- **F8** teleports you to your partner (same level). Enemy health (25–500 %) can be set in the **Esc menu** ("Enemy Health (Co-op)", each press +25 %), as a slider under **Options → Game Settings**, or with **F9/F10**. The value is shared with the partner. The menu entry follows the game language (EN/DE/FR/IT/ES).
+- Gad powers and secrets are shared.
+- Breaking planks fall for both players.
+- Cheat characters (e.g. "Play as Duppie") are shown with their real model and textures on the partner's screen.
 - Connect via **Steam invite** (no port forwarding) or via **IP address**.
 
 ## Installation
@@ -67,13 +75,17 @@ With `verbindung=ip` data goes directly over UDP port 27915.
 | port | 27915 | UDP port for `verbindung=ip` |
 | name | empty | Your player name, max. 15 characters |
 | schrift | 1 | Name tag font, game fonts 0–13 (1 = Chalkie) |
+| teleport_taste | 119 | Key for teleporting to the partner (F8), same level only |
+| gegner_leben | 100 | Enemy health in percent (25–500), F9/F10 change it in game |
+| leben_taste_minus / leben_taste_plus | 120 / 121 | Keys for enemy health −/+ 25 % (F9/F10) |
 | schrifttest | 0 | 1 = show font samples on screen |
 | anim_mode | 2 | Partner display, 2 = animated (do not change) |
 | diag_log | 0 | 1 = verbose log for troubleshooting |
 
 ## Known limitations
 
-- A partner's weapon appears only after you have held that weapon yourself once on your PC.
+- A partner's weapon appears only after you have held that weapon yourself once in the current level.
+- Enemies respawn for the player who leaves a level and comes back, as in single player. They stay dead only for the partner.
 - The game has a single aura mesh: if both players use the Enseigne at the same time, each sees only their own aura.
 - The partner's Enseigne aura has no sound.
 - The mod targets the current Steam build (`thoth_x64.exe`, build `6383d7b6`). A game update may break it.
